@@ -1,8 +1,8 @@
-// dsh-runner 0.26.1 的离线冒烟测试（CI 与本地都用它）。
+// dsh-runner 0.27.0 的离线冒烟测试（CI 与本地都用它）。
 //
 // 覆盖（SPEC 第 5 节 smoke 要求）：
 // 1. 用假的 window.__ModuleLoader__ / react / localStorage 执行 client.js，确认模块 id 与注入；
-// 2. client.js 的 PLUGIN_VERSION 与 package.json version 一致（0.26.1）；
+// 2. client.js 的 PLUGIN_VERSION 与 package.json version 一致（0.27.0）；
 // 3. slot 注册集合恰为 6 个：conversation.composer.dock / main / sidebar.panellist /
 //    settings.section / plugins.detail.badge / plugins.detail.section；
 // 4. __test 纯函数断言：stripAnsi / formatUptime / formatBytes / commandMatchesProject /
@@ -53,7 +53,7 @@ const moduleExports = registration.factory((name) => {
   throw new Error("client.js 出现了未预期的 require: " + name);
 });
 assert.equal(moduleExports.name, "dsh-runner");
-assert.deepEqual(moduleExports.inject, ["slots", "connection"]);
+assert.deepEqual(moduleExports.inject, ["slots", "connection", "contextMenus", "layout"]);
 
 const __test = moduleExports.__test;
 assert.notEqual(__test, undefined, "client.js 必须导出 __test 纯函数入口");
@@ -68,8 +68,10 @@ assert.deepEqual(
     "formatProcessChildren",
     "formatUptime",
     "headerActionsFor",
+    "headerMenuPlacement",
     "isProjectCollapsed",
     "occupantSummary",
+    "openActionUrl",
     "projectColorOf",
     "rowActionsFor",
     "runnerStatusText",
@@ -84,7 +86,23 @@ assert.deepEqual(
 const versionMatch = /var PLUGIN_VERSION = "([^"]+)";/.exec(source);
 assert.ok(versionMatch !== null, "client.js 必须有 PLUGIN_VERSION 常量");
 assert.equal(versionMatch[1], manifest.version, "PLUGIN_VERSION 必须与 package.json version 一致");
-assert.equal(manifest.version, "0.26.1", "目标版本是 0.26.1");
+assert.equal(manifest.version, "0.27.0", "目标版本是 0.27.0");
+
+// Menu placement uses viewport coordinates; verify each edge and bottom flip.
+for (const [rect, w, h] of [
+  [{left:5, top:7, bottom:33, width:140},1440,900],
+  [{left:1310, top:7, bottom:33, width:120},1440,900],
+  [{left:580, top:700, bottom:726, width:120},820,800],
+  [{left:190, top:7, bottom:33, width:210},320,480]
+]) {
+  const p=__test.headerMenuPlacement(rect,w,h);
+  assert.ok(p.left>=12 && p.left+p.width<=w-12.001+0.01);
+  assert.ok(p.top>=12 && p.top+p.maxHeight<=h-12+0.01);
+}
+assert.equal(__test.openActionUrl({ports:[5173],readyPort:null,openAction:{type:'url',urlTemplate:'http://127.0.0.1:{port}/app'}}),'http://127.0.0.1:5173/app');
+assert.equal(__test.openActionUrl({ports:[8000,5173],readyPort:5173,openAction:{type:'url',urlTemplate:'https://localhost:{port}'}}),'https://localhost:5173/');
+assert.throws(()=>__test.openActionUrl({ports:[1,2],openAction:{type:'url',urlTemplate:'http://localhost:{port}'}}));
+assert.throws(()=>__test.openActionUrl({openAction:{type:'url',urlTemplate:'javascript:alert(1)'}}));
 
 // ---- 4. 纯函数断言 ----
 assert.equal(__test.stripAnsi("\u001b[31mred\u001b[0m"), "red");
@@ -341,7 +359,7 @@ assert.equal(iconTree.props.height, 20);
 assert.equal(sidebar.component({}).props.width, 16, "默认图标尺寸 16");
 
 // 6.2 RunnerPage：无会话也展示全局运行面板（全部项目）
-const page = mainEntry.component({});
+const page = mainEntry.component({ useContextMenu: () => ({ getTriggerProps: () => ({}) }) });
 assert.equal(page.props["data-dsh-runner-page"], "1", "RunnerPage 根节点必须有 data-dsh-runner-page");
 assert.ok(textOf(page).includes("全部项目"), "全局运行面板应显示「全部项目」");
 assert.ok(textOf(page).includes("正在读取运行面板状态"), "首帧未就绪时应显示加载态，不能先按展开渲染");

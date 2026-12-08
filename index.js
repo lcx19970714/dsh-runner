@@ -57,6 +57,7 @@ const RPC_ENDPOINTS = [
   "project/killPort",
   "project/adopt",
   "project/release",
+  "project/focus",
   "project/log",
   "project/log/clear"
 ];
@@ -174,6 +175,7 @@ function pickCommandPatch(args) {
     "ports",
     "readyPort",
     "readyTimeoutMs",
+    "openAction",
     "dependsOn"
   ];
   for (const field of fields) {
@@ -450,6 +452,16 @@ async function dispatch(runner, endpoint, payload, logger) {
     const released = await runner.release(projectPath, commandId);
     return { released: released, runners: runner.list(projectPath) };
   }
+  if (endpoint === "project/focus") {
+    const projectPath = requireProjectPath(data);
+    const commandId = requireCommandId(data);
+    const loaded = await loadHostConfig(logger);
+    const command = loaded.config.commands.find((item) => item.id === commandId);
+    if (command === undefined) throw new RpcError("not-found", "找不到命令：" + commandId, { commandId });
+    assertCommandProject(command, projectPath);
+    if (command.openAction?.type !== "window") throw new RpcError("bad-request", "命令未配置窗口打开动作", { commandId });
+    return runner.focusWindow(projectPath, commandId, command.openAction.titleContains);
+  }
   if (endpoint === "project/log") {
     const projectPath = requireProjectPath(data);
     const commandId = requireCommandId(data);
@@ -549,6 +561,14 @@ function registerConfigTool(ctx, logger) {
       ports: { type: "array", items: { type: "integer" }, description: "TCP ports the command listens on; used for a pre-start port check and diagnostics." },
       readyPort: { oneOf: [{ type: "integer" }, { type: "null" }], description: "Port that signals readiness; must be one of ports. Omit/null when not needed." },
       readyTimeoutMs: { type: "integer", description: "Readiness timeout in ms (1000-1800000), default 120000." },
+      openAction: {
+        oneOf: [
+          { type: "null" },
+          { type: "object", properties: { type: { type: "string", const: "url", required: true }, urlTemplate: { type: "string", required: true } }, additionalProperties: false },
+          { type: "object", properties: { type: { type: "string", const: "window", required: true }, titleContains: { type: "string", required: true } }, additionalProperties: false }
+        ],
+        description: "Optional action for a running command: HTTP(S) URL template (only {port}, resolved from readyPort or the sole declared port), or a Windows window title substring limited to this managed process tree. Set null to clear. Does not execute a shell."
+      },
       dependsOn: { type: "array", items: { type: "string" }, description: "Ids of commands that must be running before this one starts." }
     },
     output: {

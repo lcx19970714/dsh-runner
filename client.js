@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
     // 一、常量
     // =====================================================================
     var PLUGIN_NAME = "dsh-runner";
-    var PLUGIN_VERSION = "0.26.1";
+    var PLUGIN_VERSION = "0.27.0";
 
     // 左侧导航面板 / main 面板的稳定 id。
     var PANEL_ID = "dsh-runner";
@@ -97,6 +97,7 @@ window.__ModuleLoader__.load({
 /* ---- 0. 令牌 ---- */
 .dshRunnerPage,
 .dshRunnerHeaderFloat,
+.dshRunnerHeaderMenu,
 .dshRunnerLogBubble,
 .dshRunnerDialog,
 .dshLimobCfgPage,
@@ -310,6 +311,7 @@ window.__ModuleLoader__.load({
 .dshRunnerMiniBtn[data-action="stop"]:hover:not([disabled]) { color: var(--drr-error-ink); background: color-mix(in srgb, var(--drr-error) 12%, transparent); border-color: color-mix(in srgb, var(--drr-error) 30%, transparent); }
 .dshRunnerMiniBtn[data-action="adopt"]:hover:not([disabled]) { color: var(--drr-warn-ink); background: color-mix(in srgb, var(--drr-warn) 12%, transparent); border-color: color-mix(in srgb, var(--drr-warn) 32%, transparent); }
 
+.dshRunnerOpenError { position: absolute; z-index: 10002; right: 0; top: 100%; width: 240px; padding: 8px 10px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-state-error-primary); box-shadow: 0 6px 20px rgba(0,0,0,.2); font-size: 11px; line-height: 16px; white-space: normal; }
 /* ---- 3. 标签 / 开关 / 表单控件 ---- */
 .dshLimobTag {
   display: inline-flex;
@@ -718,8 +720,9 @@ window.__ModuleLoader__.load({
 }
 
 .dshRunnerList { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: auto; padding: 0 6px 20px 2px; }
-.dshRunnerSection { display: flex; flex-direction: column; gap: 1px; flex: none; min-width: 0; padding-top: 2px; }
-.dshRunnerSection + .dshRunnerSection { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--drr-line); }
+.dshRunnerSection { --drr-section-bg: color-mix(in srgb, var(--drr-group) 10%, var(--drr-surface)); display: flex; flex-direction: column; gap: 1px; flex: none; min-width: 0; padding: 6px; border-radius: 12px; background: var(--drr-section-bg); }
+.dshRunnerSection + .dshRunnerSection { margin-top: 10px; }
+@media (forced-colors: active) { .dshRunnerSection { outline: 1px solid CanvasText; } }
 .dshRunnerSectionHead {
   position: sticky;
   top: 0;
@@ -729,7 +732,8 @@ window.__ModuleLoader__.load({
   gap: 7px;
   padding: 5px 6px 7px 2px;
   min-width: 0;
-  background: var(--drr-surface);
+  background: var(--drr-section-bg);
+  border-radius: 8px;
 }
 .dshRunnerSectionToggle {
   display: inline-flex;
@@ -749,19 +753,6 @@ window.__ModuleLoader__.load({
 .dshRunnerSectionToggle > svg { width: 14px; height: 14px; transition: transform .16s var(--drr-ease); }
 .dshRunnerSectionToggle[aria-expanded="false"] > svg { transform: rotate(-90deg); }
 .dshRunnerSectionToggle:hover { background: var(--drr-fill-1); color: var(--drr-text); }
-.dshRunnerColorSwatch {
-  flex: none;
-  width: 9px;
-  height: 9px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  cursor: pointer;
-  background: var(--drr-swatch, var(--drr-idle));
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--drr-swatch, var(--drr-idle)) 18%, transparent);
-  transition: box-shadow .14s var(--drr-ease), transform .14s var(--drr-ease);
-}
-.dshRunnerColorSwatch:hover { transform: scale(1.1); box-shadow: 0 0 0 4px color-mix(in srgb, var(--drr-swatch, var(--drr-idle)) 26%, transparent); }
 .dshRunnerColorRow { display: flex; align-items: center; gap: 5px; padding: 4px 8px 8px; flex-wrap: wrap; }
 .dshRunnerColorLabel { margin-right: 3px; font-size: 10.5px; line-height: 1; color: var(--drr-text-3); }
 .dshRunnerColorChip { width: 16px; height: 16px; padding: 0; border: 0; border-radius: 50%; cursor: pointer; opacity: .9; transition: transform .14s var(--drr-ease), box-shadow .14s var(--drr-ease); }
@@ -830,6 +821,9 @@ window.__ModuleLoader__.load({
   cursor: pointer;
   transition: background-color .12s var(--drr-ease), box-shadow .12s var(--drr-ease);
 }
+.dshRunnerDeleteConfirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; line-height: 1.5; color: var(--drr-text-2); }
+.dshRunnerDeleteConfirm > span { flex-basis: 100%; overflow-wrap: anywhere; }
+.dshRunnerRow:focus-visible { outline: 2px solid var(--drr-brand); outline-offset: -2px; }
 .dshRunnerRow:last-child { border-bottom-color: transparent; }
 .dshRunnerRow:hover { background: var(--drr-fill-1); }
 .dshRunnerRow[data-selected="true"] { background: var(--drr-fill-2); border-radius: var(--drr-r-sm); box-shadow: inset 0 0 0 1px var(--drr-line-2); }
@@ -969,66 +963,120 @@ window.__ModuleLoader__.load({
   transform: translate(-50%, -50%);
   z-index: 9999;
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
+  width: max-content;
+  max-width: min(760px, calc(100vw - 32px));
   gap: 6px;
-  overflow: hidden;
-  pointer-events: none;
-  -webkit-app-region: no-drag;
-}
-.dshRunnerHeaderChip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex: 0 1 auto;
-  min-width: 0;
-  height: 24px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 999px;
-  background: light-dark(color-mix(in srgb, var(--drr-chip, var(--drr-text)) 8%, transparent), color-mix(in srgb, var(--drr-chip, var(--drr-text)) 14%, transparent));
-  box-shadow: inset 0 0 0 1px var(--drr-line-2);
-  font-size: 11px;
-  line-height: 1;
-  white-space: nowrap;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
   pointer-events: auto;
   -webkit-app-region: no-drag;
-  transition: background-color .14s var(--drr-ease);
 }
-.dshRunnerHeaderChip:hover { background: light-dark(color-mix(in srgb, var(--drr-chip, var(--drr-text)) 12%, transparent), color-mix(in srgb, var(--drr-chip, var(--drr-text)) 22%, transparent)); }
-.dshRunnerHeaderChip .dshRunnerDot { margin-top: 0; align-self: center; width: 6px; height: 6px; box-shadow: 0 0 0 2px color-mix(in srgb, var(--drr-chip, var(--drr-text)) 18%, transparent); }
-.dshRunnerHeaderName { min-width: 0; font-weight: 500; color: var(--drr-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dshRunnerHeaderState { flex: none; white-space: nowrap; color: var(--drr-text-2); font-size: 10.5px; font-variant-numeric: tabular-nums; }
-.dshRunnerHeaderState[data-status="running"] { color: var(--drr-ok-ink); }
-.dshRunnerHeaderState[data-status="queued"] { color: var(--drr-text-3); }
-.dshRunnerHeaderState[data-status="starting"],
-.dshRunnerHeaderState[data-status="stopping"] { color: var(--drr-warn-ink); }
-.dshRunnerHeaderState[data-status="failed"],
-.dshRunnerHeaderState[data-status="exited"] { color: var(--drr-error-ink); }
-.dshRunnerHeaderActions { display: inline-flex; align-items: center; gap: 1px; flex: none; margin-left: 1px; -webkit-app-region: no-drag; }
+.dshRunnerHeaderSummary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--drr-chip) 12%, var(--drr-surface));
+  color: var(--drr-text-2);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+  transition: background-color .14s var(--drr-ease), color .14s var(--drr-ease);
+}
+.dshRunnerHeaderSummary:hover,
+.dshRunnerHeaderSummary[aria-expanded="true"] { background: color-mix(in srgb, var(--drr-chip, var(--drr-text)) 12%, transparent); color: var(--drr-text); }
+.dshRunnerHeaderSummary:focus-visible { outline: 2px solid color-mix(in srgb, var(--drr-brand) 55%, transparent); outline-offset: 2px; }
+.dshRunnerHeaderSummary > svg { width: 13px; height: 13px; flex: none; color: var(--drr-text-3); }
+.dshRunnerHeaderSummaryCount { color: var(--drr-text); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dshRunnerHeaderSummaryProject { min-width: 0; max-width: 132px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--drr-text); font-weight: 500; }
+.dshRunnerHeaderSummary[data-density="all"] .dshRunnerHeaderSummaryProject { max-width: 108px; }
+.dshRunnerHeaderSummaryIssue { flex: none; color: var(--drr-error-ink); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dshRunnerHeaderSummaryIssue[data-tone="warning"] { color: var(--drr-warn-ink); }
+.dshRunnerHeaderSummary .dshRunnerHeaderSummaryCaret { width: 12px; height: 12px; flex: none; color: var(--drr-text-3); transition: transform .14s var(--drr-ease); }
+.dshRunnerHeaderSummary[aria-expanded="true"] .dshRunnerHeaderSummaryCaret { transform: rotate(180deg); }
+.dshRunnerHeaderGroupWrap { position: relative; display: inline-flex; flex: none; min-width: 0; pointer-events: auto; }
+.dshRunnerHeaderMenu {
+  z-index: 10000;
+  box-sizing: border-box;
+  font-family: inherit;
+  position: fixed;
+  top: 40px;
+  left: 12px;
+  width: min(420px, calc(100vw - 24px));
+  max-height: min(68vh, 560px);
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid var(--drr-line-2);
+  border-radius: var(--drr-r-md);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--drr-shadow-pop);
+  color: var(--drr-text);
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+  animation: drr-pop .14s var(--drr-ease);
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--drr-text) 20%, transparent) transparent;
+}
+.dshRunnerHeaderMenu::-webkit-scrollbar { width: 10px; }
+.dshRunnerHeaderMenu::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--drr-text) 18%, transparent); background-clip: content-box; border: 3px solid transparent; border-radius: 999px; }
+.dshRunnerHeaderMenu:focus-visible { outline: 2px solid color-mix(in srgb, var(--drr-brand) 48%, transparent); outline-offset: 2px; }
+.dshRunnerHeaderGroup { padding: 4px; border-radius: 8px; background: color-mix(in srgb, var(--drr-group) 10%, var(--drr-surface)); }
+.dshRunnerHeaderGroup + .dshRunnerHeaderGroup { margin-top: 4px; border-top: 1px solid var(--drr-line); padding-top: 6px; }
+.dshRunnerHeaderGroupHead { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 5px 8px 6px; }
+.dshRunnerHeaderGroupName { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; font-weight: 600; color: var(--drr-text); }
+.dshRunnerHeaderGroupCount { flex: none; color: var(--drr-text-3); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dshRunnerHeaderGroupIssue { flex: none; color: var(--drr-warn-ink); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dshRunnerHeaderGroupIssue[data-tone="error"] { color: var(--drr-error-ink); }
+.dshRunnerHeaderRow { display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 30px; padding: 3px 6px 3px 10px; border-radius: 7px; transition: background-color .12s var(--drr-ease); }
+.dshRunnerHeaderRow:hover { background: var(--drr-fill-1); }
+.dshRunnerHeaderRowMain { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; border: 0; padding: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.dshRunnerHeaderRowMain:focus-visible { outline: 2px solid color-mix(in srgb, var(--drr-brand) 48%, transparent); outline-offset: 1px; border-radius: 4px; }
+.dshRunnerHeaderRowName { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 500; color: var(--drr-text); }
+.dshRunnerHeaderRowState { flex: none; max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--drr-text-3); font-size: 10px; }
+.dshRunnerHeaderRowState[data-status="running"] { color: var(--drr-ok-ink); }
+.dshRunnerHeaderRowState[data-status="queued"],
+.dshRunnerHeaderRowState[data-status="starting"],
+.dshRunnerHeaderRowState[data-status="stopping"],
+.dshRunnerHeaderRowState[data-status="external"] { color: var(--drr-warn-ink); }
+.dshRunnerHeaderRowState[data-status="failed"],
+.dshRunnerHeaderRowState[data-status="exited"] { color: var(--drr-error-ink); }
+.dshRunnerHeaderRowActions { display: inline-flex; align-items: center; gap: 1px; flex: none; }
 .dshRunnerHeaderBtn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: 6px;
   background: transparent;
   color: var(--drr-text-2);
   font: inherit;
-  font-size: 10px;
   line-height: 1;
   cursor: pointer;
   -webkit-app-region: no-drag;
-  transition: background-color .12s var(--drr-ease), color .12s var(--drr-ease);
+  transition: background-color .12s var(--drr-ease), color .12s var(--drr-ease), opacity .12s var(--drr-ease);
 }
-.dshRunnerHeaderBtn > svg { width: 10px; height: 10px; }
-.dshRunnerHeaderBtn:hover { background: color-mix(in srgb, var(--drr-text) 14%, transparent); color: var(--drr-text); }
-.dshRunnerHeaderBtn[data-action="stop"]:hover { color: var(--drr-error-ink); background: color-mix(in srgb, var(--drr-text) 12%, transparent); }
+.dshRunnerHeaderBtn > svg { width: 12px; height: 12px; }
+.dshRunnerHeaderBtn:hover { background: var(--drr-fill-2); color: var(--drr-text); }
+.dshRunnerHeaderBtn[data-action="stop"]:hover { color: var(--drr-error-ink); }
 .dshRunnerHeaderBtn:disabled { opacity: .4; cursor: default; background: transparent; }
+.dshRunnerHeaderEmpty { padding: 14px 10px; color: var(--drr-text-3); font-size: 11px; line-height: 16px; text-align: center; }
+.dshRunnerHeaderMenuError { margin: 3px 4px 5px; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, var(--drr-error) 9%, transparent); color: var(--drr-error-ink); font-size: 10px; line-height: 14px; word-break: break-word; }
+.dshRunnerHeaderMenuHint { padding: 7px 8px 3px; border-top: 1px solid var(--drr-line); color: var(--drr-text-3); font-size: 10px; line-height: 14px; }
 
 .dshRunnerLogBubble {
   position: fixed;
@@ -1041,7 +1089,7 @@ window.__ModuleLoader__.load({
   background: var(--dsw-alias-bg-layer-1);
   box-shadow: var(--drr-shadow-pop);
   overflow: hidden;
-  pointer-events: auto;
+  pointer-events: none;
   -webkit-app-region: no-drag;
   font-size: 11.5px;
   line-height: 16px;
@@ -1612,6 +1660,21 @@ window.__ModuleLoader__.load({
 
     // 面板折叠偏好的模块级缓存：apply() 预取，页面切换时直接用缓存渲染，
     // 避免「先按默认全展开渲染一帧、再被 ui/get 的异步结果折叠」的闪烁。
+    // 顶部列表到运行页的一次性定位请求；页面已打开时也接收新目标。
+    var 待定位运行命令 = null;
+    var 运行定位订阅 = new Set();
+    function 请求定位运行命令(目标) {
+      var 上个目标 = 待定位运行命令;
+      待定位运行命令 = { projectPath: 目标.projectPath, commandId: 目标.commandId };
+      try {
+        runtimeCtx.layout.selectPanel(PANEL_ID);
+      } catch (错误) {
+        待定位运行命令 = 上个目标;
+        throw 错误;
+      }
+      运行定位订阅.forEach(function (通知) { 通知(待定位运行命令); });
+    }
+
     var uiStateCache = null;
     var uiStateLoadPromise = null;
 
@@ -1845,6 +1908,10 @@ window.__ModuleLoader__.load({
      * - 已接管的外部实例：停止 + 重启（重启天然会换成托管进程，之后有实时日志）；
      * - 普通托管：未运行 → 启动；运行中/启动中 → 停止 + 重启；停止中 → 只读。
      */
+    function 命令仍在运行(状态) {
+      return 状态 === "queued" || 状态 === "starting" || 状态 === "running" || 状态 === "stopping";
+    }
+
     function rowActionsFor(options) {
       var status = options !== null && options !== undefined && typeof options.status === "string" ? options.status : "idle";
       var hasRunner = options !== null && options !== undefined && options.hasRunner === true;
@@ -2255,6 +2322,8 @@ window.__ModuleLoader__.load({
       down: { paths: ["M12 5v14", "M18.5 12.5 12 19l-6.5-6.5"] },
       sliders: { paths: ["M4 8h3.5", "M11.5 8H20", "M4 16h8", "M16 16h4"], dots: [[9.5, 8], [14, 16]] },
       copy: { paths: ["M20 9h-8.5A2.5 2.5 0 0 0 9 11.5V20a2.5 2.5 0 0 0 2.5 2.5H20A2.5 2.5 0 0 0 22.5 20v-8.5A2.5 2.5 0 0 0 20 9z", "M5 15H4.5A2.5 2.5 0 0 1 2 12.5v-8A2.5 2.5 0 0 1 4.5 2h8A2.5 2.5 0 0 1 15 4.5V5"] },
+      external: { paths: ["M14 3h7v7", "M21 3 11 13", "M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"] },
+      window: { paths: ["M4 4h16v16H4z", "M4 9h16", "M7 6.5h.01"] },
       terminal: { paths: ["M4 17l6-6-6-6", "M12 19h8"] },
       alert: { paths: ["M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z", "M12 9v4", "M12 17h.01"] },
       check: { paths: ["M20 6 9 17l-5-5"] }
@@ -2316,6 +2385,62 @@ window.__ModuleLoader__.load({
     // =====================================================================
     // 十一、配置编辑器（settings.section 与运行面板「管理命令」弹窗共用）
     // =====================================================================
+    function headerMenuPlacement(rect, viewportWidth, viewportHeight) {
+      var margin = 12, gap = 8;
+      var width = Math.max(0, Math.min(420, viewportWidth - margin * 2));
+      var below = Math.max(0, viewportHeight - rect.bottom - gap - margin);
+      var above = Math.max(0, rect.top - gap - margin);
+      var useBelow = below >= Math.min(220, viewportHeight * 0.5) || below >= above;
+      var maxHeight = Math.min(560, useBelow ? below : above);
+      return {
+        width: width,
+        left: Math.max(margin, Math.min(rect.left + rect.width / 2 - width / 2, viewportWidth - width - margin)),
+        top: useBelow ? rect.bottom + gap : Math.max(margin, rect.top - gap - maxHeight),
+        maxHeight: maxHeight
+      };
+    }
+
+    function openActionUrl(command) {
+      var action = command && command.openAction;
+      if (!action || action.type !== "url") return "";
+      var ports = Array.isArray(command.ports) ? command.ports : [];
+      var port = Number.isInteger(command.readyPort) ? command.readyPort : (ports.length === 1 ? ports[0] : null);
+      if (action.urlTemplate.includes("{port}") && (!Number.isInteger(port) || port < 1)) throw new Error("打开网页需要明确的就绪端口或唯一声明端口");
+      var url = new URL(action.urlTemplate.replace(/\{port\}/g, String(port)));
+      if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) throw new Error("仅支持不含凭据的 HTTP(S) 网页");
+      return url.href;
+    }
+
+    function openRunningResult(command, projectPath) {
+      var action = command && command.openAction;
+      if (!action) return Promise.reject(new Error("该命令没有配置打开动作"));
+      if (action.type === "url") {
+        var url = openActionUrl(command);
+        window.open(url, "_blank", "noopener,noreferrer");
+        return Promise.resolve({ opened: true, url: url });
+      }
+      return rpc("project/focus", { projectPath: projectPath, commandId: command.id });
+    }
+
+    function ResultAction(props) {
+      var command = props.command;
+      var action = command && command.openAction;
+      var pair = react.useState(false), busy = pair[0], setBusy = pair[1];
+      var errorPair = react.useState(""), error = errorPair[0], setError = errorPair[1];
+      if (!action || (props.status !== "running" && !(props.status === "external" && action.type === "url"))) return null;
+      var label = action.type === "url" ? "打开网页" : "显示窗口";
+      return h("span", { style: { display: "inline-flex", position: "relative" } },
+        h("button", { type: "button", className: "dshLimobIconBtn", "data-action": "open-result",
+          title: error || label, "aria-label": label + "：" + command.title, disabled: busy,
+          onClick: function (event) {
+            event.stopPropagation(); setError("");
+            try { setBusy(true); Promise.resolve(openRunningResult(command, props.projectPath)).catch(function (e) { setError(messageOf(e)); }).finally(function () { setBusy(false); }); }
+            catch (e) { setBusy(false); setError(messageOf(e)); }
+          }
+        }, limobIcon(action.type === "url" ? "external" : "window", 14)),
+        error ? h("span", { role: "alert", className: "dshRunnerOpenError" }, error) : null);
+    }
+
     function emptyDraft(projectPath) {
       var hasProject = typeof projectPath === "string" && projectPath !== "";
       return {
@@ -2330,7 +2455,8 @@ window.__ModuleLoader__.load({
         portsText: "",
         readyPortText: "",
         readyTimeoutText: "120000",
-        dependsOn: []
+        dependsOn: [],
+        openType: "none", openTarget: ""
       };
     }
 
@@ -2352,6 +2478,8 @@ window.__ModuleLoader__.load({
         portsText: ports.join(", "),
         readyPortText: command.readyPort === null || command.readyPort === undefined ? "" : String(command.readyPort),
         readyTimeoutText: typeof command.readyTimeoutMs === "number" ? String(command.readyTimeoutMs) : "120000",
+        openType: command.openAction ? command.openAction.type : "none",
+        openTarget: command.openAction ? (command.openAction.urlTemplate || command.openAction.titleContains || "") : "",
         dependsOn: Array.isArray(command.dependsOn) ? command.dependsOn.slice() : []
       };
     }
@@ -2432,7 +2560,9 @@ window.__ModuleLoader__.load({
         ports: ports,
         readyPort: readyPort,
         readyTimeoutMs: readyTimeoutMs,
-        dependsOn: dependsOn
+        dependsOn: dependsOn,
+        openAction: draft.openType === "url" ? { type: "url", urlTemplate: String(draft.openTarget || "").trim() }
+          : draft.openType === "window" ? { type: "window", titleContains: String(draft.openTarget || "").trim() } : null
       };
     }
 
@@ -2797,6 +2927,18 @@ window.__ModuleLoader__.load({
             editing.scope === "project"
               ? h("span", { className: "dshLimobFieldHint" }, "只在该工作区的会话与运行面板里出现；下拉列表来自 DSH 已注册的工作区。")
               : null),
+          h("label", { className: "dshLimobFormField" },
+            h("span", null, "运行后快捷打开（可选）"),
+            h("select", { className: "dshLimobSelect", value: editing.openType,
+              onChange: function (e) { updateDraft("openType", e.target.value); updateDraft("openTarget", ""); }
+            }, h("option", { value: "none" }, "不配置"), h("option", { value: "url" }, "网页"), h("option", { value: "window" }, "Windows 窗口"))),
+          editing.openType !== "none" ? h("label", { className: "dshLimobFormField" },
+            h("span", null, editing.openType === "url" ? "网页地址（支持 {port}）" : "窗口标题包含"),
+            h("input", { className: "dshLimobInput", value: editing.openTarget,
+              placeholder: editing.openType === "url" ? "http://127.0.0.1:{port}" : "应用窗口标题关键字",
+              onChange: function (e) { updateDraft("openTarget", e.target.value); } }),
+            h("span", { className: "dshLimobFieldHint" }, editing.openType === "url"
+              ? "点击时打开；{port} 使用就绪端口或唯一声明端口。" : "仅匹配本命令的托管进程树；多窗口时请填写更具体的标题。")) : null,
           h("label", { className: "dshLimobFormField", "data-wide": "true" },
             h("span", null, "环境变量（每行 KEY=VALUE）"),
             h("textarea", {
@@ -2993,6 +3135,47 @@ window.__ModuleLoader__.load({
     // 十三、运行面板（左侧导航「运行」+ main 槽位）
     // =====================================================================
     function RunnerPage(props) {
+      var 定位状态 = react.useState(待定位运行命令);
+      var 定位目标 = 定位状态[0];
+      var 设置定位目标 = 定位状态[1];
+      react.useEffect(function () {
+        运行定位订阅.add(设置定位目标);
+        设置定位目标(待定位运行命令);
+        return function () { 运行定位订阅.delete(设置定位目标); };
+      }, []);
+      var 菜单绑定 = props.useContextMenu();
+      var 删除确认状态 = react.useState(null);
+      var 待删除命令 = 删除确认状态[0];
+      var 设置待删除命令 = 删除确认状态[1];
+      var 删除忙状态 = react.useState(false);
+      var 正在删除 = 删除忙状态[0];
+      var 设置正在删除 = 删除忙状态[1];
+      var 删除锁 = react.useRef(false);
+      var 菜单上下文 = react.useRef(null);
+      var 删除确认按钮 = react.useRef(null);
+      react.useEffect(function () {
+        return runtimeCtx.contextMenus.register({
+          id: "dsh-runner.command.delete",
+          target: "dsh-runner.command",
+          order: 10,
+          resolve: function (目标) {
+            var 当前 = 菜单上下文.current;
+            var 命令 = commandsOf(当前.config).find(function (项) { return 项.id === 目标.commandId; });
+            if (命令 === undefined) return [];
+            var 运行中 = 当前.runners.some(function (项) { return 项.commandId === 命令.id && 命令仍在运行(项.status); });
+            return [{
+              id: "delete",
+              label: 运行中 ? "删除命令（请先停止）" : "删除命令",
+              danger: true,
+              disabled: 运行中 || 当前.正在删除 || 当前.flow !== null || Object.keys(当前.pending).length > 0,
+              run: function () { 设置待删除命令(Object.assign({}, 命令, { 菜单项目路径: 目标.projectPath })); }
+            }];
+          }
+        });
+      }, []);
+      react.useEffect(function () {
+        if (待删除命令 !== null && 删除确认按钮.current !== null) 删除确认按钮.current.focus();
+      }, [待删除命令]);
       var active = useActiveSession(props);
       var config = useConfig();
       var currentProjectPath = active !== null && active !== undefined
@@ -3002,7 +3185,9 @@ window.__ModuleLoader__.load({
       var workspaceOptions = workspaceOptionsFrom(props !== undefined ? props.useWorkspaces : undefined);
 
       var runnersPair = react.useState([]);
-      var runners = runnersPair[0];
+      var runners = runnersPair[0].filter(function (项) {
+        return 命令仍在运行(项.status) || commandsOf(config).some(function (命令) { return 命令.id === 项.commandId; });
+      });
       var setRunners = runnersPair[1];
       var diagnosePair = react.useState([]);
       var diagnose = diagnosePair[0];
@@ -3035,6 +3220,47 @@ window.__ModuleLoader__.load({
       var flowPair = react.useState(null);
       var flow = flowPair[0];
       var setFlow = flowPair[1];
+      菜单上下文.current = { config: config, runners: runners, pending: pending, flow: flow, 正在删除: 正在删除 };
+
+      async function 确认删除命令() {
+        if (待删除命令 === null || 删除锁.current) return;
+        var 命令 = 待删除命令;
+        删除锁.current = true;
+        设置正在删除(true);
+        setError(null);
+        try {
+          var 状态 = await rpc("project/status", {});
+          if (状态.runners.some(function (项) { return 项.commandId === 命令.id && 命令仍在运行(项.status); })) {
+            throw new Error("「" + 命令.title + "」仍在运行，请先停止所有实例再删除。");
+          }
+          await mutate("config/delete", { id: 命令.id });
+          设置待删除命令(null);
+          logTailCache.forEach(function (_值, 键) {
+            if (键.endsWith("|" + 命令.id)) logTailCache.delete(键);
+          });
+          setRunners(状态.runners);
+          if (selected !== null && selected.commandId === 命令.id) {
+            setSelected(function (当前选择) { return 当前选择 !== null && 当前选择.commandId === 命令.id ? null : 当前选择; });
+            setLogState(null);
+          }
+          var 上次选择 = uiStateRef.current.lastSelected;
+          if (上次选择 !== null && 上次选择 !== undefined && 上次选择.commandId === 命令.id) {
+            applyUiState(Object.assign({}, uiStateRef.current, { lastSelected: null }));
+            try {
+              await rpc("ui/update", { lastSelected: null });
+            } catch (偏好错误) {
+              setError(new Error("命令已删除，但上次查看记录保存失败：" + messageOf(偏好错误)));
+            }
+          }
+          runtimeCtx.contextMenus.notify("已删除命令「" + 命令.title + "」", true);
+        } catch (删除错误) {
+          setError(删除错误);
+        } finally {
+          删除锁.current = false;
+          设置正在删除(false);
+        }
+      }
+
       var conflictPair = react.useState(null);
       var conflict = conflictPair[0];
       var setConflict = conflictPair[1];
@@ -3083,6 +3309,7 @@ window.__ModuleLoader__.load({
       // 读配置 + 面板 UI 偏好（折叠状态由 Host 持久化，跨会话/重启保留）。
       react.useEffect(function () {
         var alive = true;
+        var 加载时序 = uiSeqRef.current;
         loadConfig().then(function () {
           if (alive) setConfigReady(true);
         }, function (loadError) {
@@ -3096,7 +3323,7 @@ window.__ModuleLoader__.load({
           applyUiState(uiStateCache);
           setUiLoaded(true);
           refreshUiState().then(function (snapshot) {
-            if (alive) applyUiState(snapshot);
+            if (alive && uiSeqRef.current === 加载时序) applyUiState(snapshot);
           }, function () {
             // 后台校准失败不打断已展示的缓存；用户下次切换折叠时会重新持久化。
           });
@@ -3152,9 +3379,10 @@ window.__ModuleLoader__.load({
           projectColors: previous.projectColors,
           lastSelected: pair
         });
+        var 选择时序 = uiSeqRef.current;
         rpc("ui/update", { lastSelected: pair }).then(function (value) {
           var saved = value !== null && value !== undefined ? value.uiState : undefined;
-          if (saved !== null && saved !== undefined) applyUiState(saved);
+          if (saved !== null && saved !== undefined && uiSeqRef.current === 选择时序) applyUiState(saved);
         }, function () {
           // 偏好写失败不影响日志查看：下一次选择会重试。
         });
@@ -3716,12 +3944,32 @@ window.__ModuleLoader__.load({
         return 0;
       });
 
+      react.useEffect(function () {
+        if (定位目标 === null || !uiLoaded || !configReady) return;
+        var 命令 = configById[定位目标.commandId];
+        var 分组路径 = 命令 !== undefined && 命令.scope === "project"
+          ? 命令.projectRoot : 定位目标.projectPath;
+        uiSeqRef.current += 1;
+        var 折叠项目 = uiStateRef.current.collapsedProjects.filter(function (路径) {
+          return normalizePath(路径) !== normalizePath(分组路径);
+        });
+        var 新状态 = Object.assign({}, uiStateRef.current, {
+          collapsedProjects: 折叠项目,
+          collapsedGlobal: 命令 !== undefined && 命令.scope === "global" ? false : uiStateRef.current.collapsedGlobal
+        });
+        applyUiState(新状态);
+        setSelected({ projectPath: 定位目标.projectPath, commandId: 定位目标.commandId });
+        rpc("ui/update", { collapsedProjects: 新状态.collapsedProjects, collapsedGlobal: 新状态.collapsedGlobal })
+          .catch(function (错误) { setError(错误); });
+      }, [定位目标, uiLoaded, configReady, config]);
+
       function rowsOfSection(section) {
         var rows = [];
         var targetPath = section.global === true ? undefined : section.projectPath;
         for (var commandIndex = 0; commandIndex < section.commands.length; commandIndex += 1) {
           var command = section.commands[commandIndex];
-          rows.push({ command: command, projectPath: targetPath, runner: findRowRunner(command, targetPath) });
+          var 对应实例 = findRowRunner(command, targetPath);
+          rows.push({ command: command, projectPath: 对应实例 !== undefined ? 对应实例.projectPath : targetPath, runner: 对应实例 });
         }
         for (var runnerIndex2 = 0; runnerIndex2 < runners.length; runnerIndex2 += 1) {
           var running = runners[runnerIndex2];
@@ -3815,7 +4063,12 @@ window.__ModuleLoader__.load({
           ? current.status
           : (external !== undefined ? "external" : "idle");
         var disabled = command.enabled === false;
-        var rowBusy = isRowPending(projectPath, command.id);
+        var 显示删除确认 = 待删除命令 !== null && 待删除命令.id === command.id
+          && 待删除命令.菜单项目路径 === (projectPath === undefined ? "" : projectPath);
+        var rowBusy = isRowPending(projectPath, command.id) || 显示删除确认;
+        var 菜单目标 = row.runnerOnly === true ? undefined : {
+          kind: "dsh-runner.command", value: { commandId: command.id, projectPath: projectPath === undefined ? "" : projectPath }
+        };
         var canAct = projectPath !== undefined && projectPath !== null && projectPath !== "";
         var declaredPorts = Array.isArray(command.ports) ? command.ports : [];
         var actualPorts = current !== null && current !== undefined && Array.isArray(current.actualPorts)
@@ -3876,7 +4129,7 @@ window.__ModuleLoader__.load({
             "data-action": action,
             title: title,
             "aria-label": label + "：" + String(command.title),
-            disabled: rowBusy || enabled !== true,
+            disabled: 正在删除 || rowBusy || enabled !== true,
             onClick: function (event) {
               event.stopPropagation();
               handler();
@@ -3890,7 +4143,7 @@ window.__ModuleLoader__.load({
             "data-action": action,
             title: title,
             "aria-label": label + "：" + String(command.title),
-            disabled: rowBusy || enabled !== true,
+            disabled: 正在删除 || rowBusy || enabled !== true,
             onClick: function (event) {
               event.stopPropagation();
               handler();
@@ -3930,6 +4183,20 @@ window.__ModuleLoader__.load({
         return h("div", {
           key: rowKey,
           className: "dshRunnerRow",
+          ...菜单绑定.getTriggerProps(菜单目标),
+          ref: function (元素) {
+            if (元素 === null || 定位目标 === null || selected === null) return;
+            if (selected.commandId !== 定位目标.commandId
+              || normalizePath(selected.projectPath) !== normalizePath(定位目标.projectPath)) return;
+            if (command.id !== 定位目标.commandId
+              || normalizePath(projectPath) !== normalizePath(定位目标.projectPath)) return;
+            var 分组标题 = 元素.closest(".dshRunnerSection").querySelector(".dshRunnerSectionHead");
+            元素.style.scrollMarginTop = 分组标题.getBoundingClientRect().height + "px";
+            元素.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+            元素.focus({ preventScroll: true });
+            if (待定位运行命令 === 定位目标) 待定位运行命令 = null;
+            设置定位目标(null);
+          },
           "data-command-id": command.id,
           "data-project-path": projectPath === undefined ? "" : projectPath,
           "data-status": status,
@@ -3941,7 +4208,6 @@ window.__ModuleLoader__.load({
             if (canAct) setSelected({ projectPath: projectPath, commandId: command.id });
           }
         },
-          h("span", { className: "dshRunnerDot", "data-status": status, title: runnerStatusText(status) }),
           h("div", { className: "dshRunnerRowMain" },
             h("div", { className: "dshRunnerRowTitle" },
               h("span", { className: "dshRunnerRowTitleText", title: String(command.title) }, String(command.title)),
@@ -3974,10 +4240,46 @@ window.__ModuleLoader__.load({
                     title: "声明端口当前未被本命令的进程监听"
                   }, "未绑定 :" + String(port));
                 }),
-                meta))),
+                meta)),
+            !显示删除确认 ? null : h("div", {
+              className: "dshRunnerDeleteConfirm",
+              role: "group",
+              "aria-label": "确认删除 " + command.title,
+              onClick: function (事件) { 事件.stopPropagation(); },
+              onKeyDown: function (事件) {
+                if (事件.key === "Escape" && !删除锁.current) {
+                  事件.stopPropagation();
+                  设置待删除命令(null);
+                  事件.currentTarget.closest(".dshRunnerRow").focus();
+                }
+              }
+            },
+              h("span", null, "删除「" + command.title + "」的命令配置？不会删除项目文件。"
+                + (command.scope === "global" ? "这是全局命令，所有项目均会移除。" : "")
+                + (external !== undefined ? "不会结束正在运行的外部进程。" : "")
+                + (allCommands.some(function (项) { return Array.isArray(项.dependsOn) && 项.dependsOn.indexOf(command.id) !== -1; })
+                  ? "其他命令对它的依赖也会移除。" : "")),
+              h("button", {
+                type: "button", className: "dshLimobCfgBtn dshLimobCfgBtnDanger",
+                "data-action": "confirm-delete",
+                disabled: 正在删除, onClick: 确认删除命令
+              }, 正在删除 ? "删除中…" : "确认删除"),
+              h("button", {
+                type: "button", className: "dshLimobCfgBtn",
+                "data-action": "cancel-delete", ref: 删除确认按钮, disabled: 正在删除,
+                onClick: function (事件) {
+                  设置待删除命令(null);
+                  事件.currentTarget.closest(".dshRunnerRow").focus();
+                }
+              }, "取消"))),
           h("div", { className: "dshRunnerRowActions" },
+            h(ResultAction, { command: command, projectPath: projectPath, status: status }),
             primaryAction,
-            secondaryAction));
+            secondaryAction,
+            菜单目标 === undefined ? null : props.renderFactorySlot("contextMenu.button", {
+              target: 菜单目标, label: "更多操作：" + command.title,
+              className: "dshLimobIconBtn", size: "sm"
+            })));
       }
 
       function renderSection(section) {
@@ -4010,7 +4312,8 @@ window.__ModuleLoader__.load({
           className: "dshRunnerSection",
           "data-project-path": section.global === true ? "" : section.projectPath,
           "data-current": isCurrent ? "true" : "false",
-          "data-collapsed": collapsed ? "true" : "false"
+          "data-collapsed": collapsed ? "true" : "false",
+          style: { "--drr-group": sectionColor.accent }
         },
           h("div", { className: "dshRunnerSectionHead" },
             h("button", {
@@ -4022,18 +4325,6 @@ window.__ModuleLoader__.load({
               title: collapsed ? "展开该工作区" : "折叠该工作区",
               onClick: function () { toggleSection(section); }
             }, limobIcon("chevron", 14)),
-            section.global === true ? null : h("button", {
-              type: "button",
-              className: "dshRunnerColorSwatch",
-              "data-action": "project-color",
-              "aria-label": "设置 " + sectionTitle + " 的项目颜色",
-              title: "设置项目底色",
-              style: { "--drr-swatch": sectionColor.accent, background: sectionColor.accent },
-              onClick: function (event) {
-                event.stopPropagation();
-                setColorPicker(colorPicker === section.key ? null : section.key);
-              }
-            }),
             h("div", { className: "dshRunnerSectionInfo" },
               h("div", { className: "dshRunnerSectionTitleLine" },
                 h("span", { className: "dshRunnerSectionTitle", title: section.projectPath === undefined ? "" : section.projectPath }, sectionTitle),
@@ -4051,10 +4342,19 @@ window.__ModuleLoader__.load({
               h("button", {
                 type: "button",
                 className: "dshLimobIconBtn",
+                "data-action": "project-color",
+                "aria-label": "设置 " + sectionTitle + " 的项目颜色",
+                "aria-expanded": colorPicker === section.key,
+                title: "设置分组底色",
+                onClick: function () { setColorPicker(colorPicker === section.key ? null : section.key); }
+              }, limobIcon("sliders", 14)),
+              h("button", {
+                type: "button",
+                className: "dshLimobIconBtn",
                 "data-action": "start-all",
                 title: "按依赖顺序启动本组全部命令",
                 "aria-label": "启动 " + sectionTitle + " 的全部命令",
-                disabled: flow !== null,
+                disabled: 正在删除 || flow !== null,
                 onClick: function () { runStartAll(section.projectPath); }
               }, limobIcon("play", 14)),
               h("button", {
@@ -4063,7 +4363,7 @@ window.__ModuleLoader__.load({
                 "data-action": "stop-all",
                 title: "停止本组全部命令",
                 "aria-label": "停止 " + sectionTitle + " 的全部命令",
-                disabled: flow !== null,
+                disabled: 正在删除 || flow !== null,
                 onClick: function () { runStopAll(section.projectPath); }
               }, limobIcon("stop", 13)))),
           section.global === true || colorPicker !== section.key ? null : h("div", { className: "dshRunnerColorRow" },
@@ -4314,7 +4614,7 @@ window.__ModuleLoader__.load({
               type: "button",
               className: "dshLimobCfgBtn dshLimobCfgBtnGhost",
               "data-action": "refresh",
-              disabled: flow !== null,
+              disabled: 正在删除 || flow !== null,
               title: "重新读取命令配置与运行状态",
               onClick: refresh
             }, limobIcon("refresh", 14), h("span", null, flow === "refresh" ? "刷新中…" : "刷新")),
@@ -4375,6 +4675,14 @@ window.__ModuleLoader__.load({
       var posPair = react.useState(null);
       var pos = posPair[0];
       var setPos = posPair[1];
+      var headerOpenPair = react.useState(null);
+      var headerOpenKey = headerOpenPair[0];
+      var setHeaderOpenKey = headerOpenPair[1];
+      var headerMenuRectPair = react.useState(null);
+      var headerMenuRect = headerMenuRectPair[0];
+      var setHeaderMenuRect = headerMenuRectPair[1];
+      var headerRootRef = react.useRef(null);
+      var headerTriggerRefs = react.useRef({});
       var actionKeyPair = react.useState(null);
       var actionKey = actionKeyPair[0];
       var setActionKey = actionKeyPair[1];
@@ -4412,8 +4720,8 @@ window.__ModuleLoader__.load({
       }
 
       function scheduleHoverClose() {
-        cancelHoverClose();
-        hoverCloseTimer.current = setTimeout(closeHoverLog, 300);
+        // Close as soon as the pointer leaves the command; never let the bubble intercept a neighboring row.
+        closeHoverLog();
       }
 
       function openHoverLog(item, element) {
@@ -4456,6 +4764,47 @@ window.__ModuleLoader__.load({
           }
         };
       }, []);
+
+      // 汇总菜单由点击控制；外部点击与 Escape 都能关闭。
+      react.useEffect(function () {
+        if (headerOpenKey === null) return undefined;
+        function onPointerDown(event) {
+          var target = event.target;
+          if (target !== null && typeof target.closest === "function") {
+            if (target.closest(".dshRunnerHeaderMenu") !== null) return;
+            var wrap = target.closest(".dshRunnerHeaderGroupWrap");
+            if (wrap === null || wrap.getAttribute("data-header-project") !== headerOpenKey) {
+              setHeaderOpenKey(null);
+              closeHoverLog();
+            }
+          }
+        }
+        function onKeyDown(event) {
+          if (event.key === "Escape") {
+            setHeaderOpenKey(null);
+            closeHoverLog();
+            if (headerTriggerRefs.current[headerOpenKey] !== undefined) headerTriggerRefs.current[headerOpenKey].focus();
+          }
+        }
+        document.addEventListener("pointerdown", onPointerDown);
+        document.addEventListener("keydown", onKeyDown);
+        return function () {
+          document.removeEventListener("pointerdown", onPointerDown);
+          document.removeEventListener("keydown", onKeyDown);
+        };
+      }, [headerOpenKey]);
+
+      react.useEffect(function () {
+        if (headerOpenKey === null) return undefined;
+        function reposition() { positionGroupMenu(headerOpenKey); closeHoverLog(); }
+        window.addEventListener("resize", reposition);
+        var root = headerRootRef.current;
+        if (root !== null) root.addEventListener("scroll", reposition);
+        return function () {
+          window.removeEventListener("resize", reposition);
+          if (root !== null) root.removeEventListener("scroll", reposition);
+        };
+      }, [headerOpenKey]);
 
       // 悬停期间轮询该命令的日志尾部；离开 chip/气泡即停止。
       react.useEffect(function () {
@@ -4687,10 +5036,11 @@ window.__ModuleLoader__.load({
           items.push({
             key: "cmd:" + command.id,
             title: String(command.title),
-            projectPath: currentProjectPath,
+            projectPath: commandRunner !== undefined ? commandRunner.projectPath
+              : (command.scope === "project" ? command.projectRoot : currentProjectPath),
             commandId: command.id,
             hasRunner: commandRunner !== undefined,
-            external: false,
+            external: externalEntry !== undefined,
             status: commandStatus,
             ports: Array.isArray(command.ports) ? command.ports : []
           });
@@ -4767,7 +5117,59 @@ window.__ModuleLoader__.load({
         }
       }
 
-      if (items.length === 0 || pos === null) return null;
+      // 按项目归组，标题栏每个项目保留独立摘要入口与下拉。
+      var headerGroupsByKey = {};
+      var headerGroups = [];
+      var activeCount = 0;
+      var failedCount = 0;
+      var externalCount = 0;
+      for (var groupItemIndex = 0; groupItemIndex < items.length; groupItemIndex += 1) {
+        var groupItem = items[groupItemIndex];
+        var groupPath = typeof groupItem.projectPath === "string" ? groupItem.projectPath : "";
+        var groupKey = normalizePath(groupPath) || "__unassigned__";
+        var group = headerGroupsByKey[groupKey];
+        if (group === undefined) {
+          group = {
+            key: groupKey,
+            projectPath: groupPath,
+            title: groupPath === "" ? "未指定项目" : shortProject(groupPath),
+            items: [],
+            active: 0,
+            failed: 0,
+            external: 0
+          };
+          headerGroupsByKey[groupKey] = group;
+          headerGroups.push(group);
+        }
+        group.items.push(groupItem);
+        var activeStatus = groupItem.status === "queued" || groupItem.status === "starting"
+          || groupItem.status === "running" || groupItem.status === "stopping";
+        if (activeStatus) {
+          group.active += 1;
+          activeCount += 1;
+        }
+        if (groupItem.status === "failed" || groupItem.status === "exited") {
+          group.failed += 1;
+          failedCount += 1;
+        }
+        if (groupItem.status === "external") {
+          group.external += 1;
+          externalCount += 1;
+        }
+      }
+      // Keep first-seen project order stable; status changes must not reorder the titlebar controls.
+      var headerTitleCounts = {};
+      for (var groupTitleIndex = 0; groupTitleIndex < headerGroups.length; groupTitleIndex += 1) {
+        var groupTitle = headerGroups[groupTitleIndex].title;
+        headerTitleCounts[groupTitle] = (headerTitleCounts[groupTitle] || 0) + 1;
+      }
+      for (var groupLabelIndex = 0; groupLabelIndex < headerGroups.length; groupLabelIndex += 1) {
+        var groupLabel = headerGroups[groupLabelIndex];
+        if (headerTitleCounts[groupLabel.title] > 1 && groupLabel.projectPath !== "") {
+          var groupParts = groupLabel.projectPath.replace(/[\\/]+$/, "").split(/[\\/]/);
+          if (groupParts.length > 1) groupLabel.title = groupParts[groupParts.length - 2] + " / " + groupLabel.title;
+        }
+      }
 
       // 当前悬停的命令对应的最新条目（状态可能已从 starting 变成 running）。
       var hoverItem = null;
@@ -4780,65 +5182,220 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function renderHeaderAction(item, action, iconName, label, size) {
+        var itemBusy = actionKey === item.key;
+        return h("button", {
+          key: action,
+          type: "button",
+          className: "dshRunnerHeaderBtn",
+          "data-action": action,
+          title: label,
+          "aria-label": label + "：" + item.title,
+          disabled: itemBusy,
+          onClick: function (event) {
+            event.stopPropagation();
+            runHeaderAction(item, action);
+          }
+        }, itemBusy ? null : limobIcon(iconName, size));
+      }
+
+      function 跳转运行命令(item) {
+        try {
+          请求定位运行命令(item);
+          closeHoverLog();
+          setHeaderOpenKey(null);
+        } catch (错误) {
+          setActionError({ key: item.key, message: messageOf(错误) });
+        }
+      }
+
+      function renderHeaderItem(item) {
+        var statusText = item.status === "external" ? "外部运行中" : runnerStatusText(item.status);
+        var itemError = actionError !== null && actionError !== undefined && actionError.key === item.key ? actionError.message : "";
+        var actions = headerActionsFor(item.status, item.hasRunner, item.external);
+        var tooltip = (item.projectPath === "" ? "" : item.projectPath + " · ") + item.title + " · " + statusText
+          + (item.ports.length > 0 ? " · 端口 " + item.ports.join("、") : "")
+          + (itemError === "" ? "" : " · " + itemError);
+        return h("div", {
+          key: item.key,
+          className: "dshRunnerHeaderRow",
+          onDoubleClick: function (event) {
+            if (event.target.closest(".dshRunnerHeaderRowActions") !== null) return;
+            event.preventDefault();
+            event.stopPropagation();
+            跳转运行命令(item);
+          },
+          "data-status": item.status,
+          onMouseEnter: function (event) {
+            openHoverLog(item, event.currentTarget);
+          },
+          onMouseLeave: scheduleHoverClose,
+          onFocus: function () {},
+          onBlur: function (event) {
+            if (event.currentTarget.contains(event.relatedTarget)) return;
+            scheduleHoverClose();
+          },
+          onClick: function (event) {
+            if (event.target.closest("button") !== null) return;
+            closeHoverLog();
+            openHoverLog(item, event.currentTarget);
+          }
+        },
+          h("button", {
+            type: "button",
+            className: "dshRunnerHeaderRowMain",
+            title: tooltip + " · 双击定位到运行页面",
+            "aria-label": "查看 " + item.title + " 日志；" + statusText + "；双击或按 Enter 定位到运行页面",
+            onKeyDown: function (event) {
+              if (event.key !== "Enter" || event.repeat || event.isComposing) return;
+              event.preventDefault();
+              event.stopPropagation();
+              跳转运行命令(item);
+            },
+            onClick: function (event) {
+              openHoverLog(item, event.currentTarget.closest(".dshRunnerHeaderRow"));
+            }
+          },
+            h("span", { className: "dshRunnerHeaderRowName" }, item.label !== undefined ? item.label : item.title),
+            h("span", {
+              className: "dshRunnerHeaderRowState",
+              "data-status": itemError === "" ? item.status : "failed"
+            }, itemError === "" ? statusText : "失败")),
+          h("span", { className: "dshRunnerHeaderRowActions" },
+            h(ResultAction, { command: configById[item.commandId], projectPath: item.projectPath, status: item.status }),
+            actions.start ? renderHeaderAction(item, "start", "play", "启动", 11) : null,
+            actions.stop ? renderHeaderAction(item, "stop", "stop", "停止", 10) : null,
+            actions.restart ? renderHeaderAction(item, "restart", "restart", "重启", 12) : null));
+      }
+
+
+      function positionGroupMenu(groupKey) {
+        var trigger = headerTriggerRefs.current[groupKey];
+        if (trigger === null || trigger === undefined) return;
+        var rect = trigger.getBoundingClientRect();
+        var viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
+        var viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
+        setHeaderMenuRect(headerMenuPlacement(rect, viewportWidth, viewportHeight));
+      }
+
+      function focusFirstGroupRow(groupKey) {
+        setTimeout(function () {
+          var root = headerRootRef.current;
+          if (root === null || root === undefined) return;
+          var wraps = document.querySelectorAll("[data-open-group]");
+          for (var wrapIndex = 0; wrapIndex < wraps.length; wrapIndex += 1) {
+            if (wraps[wrapIndex].getAttribute("data-open-group") !== groupKey) continue;
+            var first = wraps[wrapIndex].querySelector(".dshRunnerHeaderRowMain");
+            if (first !== null) first.focus();
+            return;
+          }
+        }, 0);
+      }
+
+      function renderHeaderGroupTrigger(group) {
+        var projectColor = projectColorOf(group.projectPath, uiStateCache !== null && uiStateCache !== undefined ? uiStateCache.projectColors : undefined);
+        var isOpen = headerOpenKey === group.key;
+        var groupStatus = group.failed > 0 ? "failed" : (group.active > 0 || group.external > 0 ? "running" : "idle");
+        var summaryText = hasProject
+          ? String(group.active + group.external) + " / " + String(group.items.length) + " 运行"
+          : (group.active + group.external > 0 ? String(group.active + group.external) + " 运行" : "全部停止");
+        var trigger = h("button", {
+          ref: function (element) {
+            if (element === null) delete headerTriggerRefs.current[group.key];
+            else {
+              headerTriggerRefs.current[group.key] = element;
+            }
+          },
+          type: "button",
+          className: "dshRunnerHeaderSummary",
+          "data-density": hasProject ? "project" : "all",
+          "data-project-group": group.key,
+          "data-status": groupStatus,
+          style: { "--drr-chip": projectColor.accent },
+          "aria-label": group.title + "：" + summaryText
+            + (group.external > 0 ? "，外部 " + String(group.external) : "")
+            + (group.failed > 0 ? "，异常 " + String(group.failed) : "")
+            + "；点击查看该项目的运行命令",
+          "aria-haspopup": "true",
+          "aria-expanded": isOpen ? "true" : "false",
+          "aria-controls": "dsh-runner-header-menu-" + group.key,
+          title: group.projectPath === "" ? group.title : group.title + " · " + group.projectPath,
+          onClick: function () {
+            closeHoverLog();
+            if (isOpen) {
+              setHeaderOpenKey(null);
+              return;
+            }
+            setHeaderOpenKey(group.key);
+            positionGroupMenu(group.key);
+          },
+          onKeyDown: function (event) {
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              closeHoverLog();
+              setHeaderOpenKey(group.key);
+              positionGroupMenu(group.key);
+              setTimeout(function () { focusFirstGroupRow(group.key); }, 0);
+            } else if (event.key === "Escape" && isOpen) {
+              event.preventDefault();
+              event.stopPropagation();
+              setHeaderOpenKey(null);
+              closeHoverLog();
+            }
+          }
+        },
+          h("span", { className: "dshRunnerHeaderSummaryProject" }, group.title),
+          h("span", { className: "dshRunnerHeaderSummaryCount" }, summaryText),
+          group.external > 0 ? h("span", { className: "dshRunnerHeaderSummaryIssue", "data-tone": "warning" }, String(group.external) + " 外部") : null,
+          group.failed > 0 ? h("span", { className: "dshRunnerHeaderSummaryIssue" }, String(group.failed) + " 异常") : null,
+          h("span", { className: "dshRunnerHeaderSummaryCaret" }, limobIcon("chevron", 12)));
+        var menu = headerOpenKey !== group.key ? null : h("div", {
+          id: "dsh-runner-header-menu-" + group.key,
+          className: "dshRunnerHeaderMenu",
+          "data-dsh-runner-header-menu": "1",
+          "data-open-group": group.key,
+          "aria-label": group.title + "的运行命令",
+          style: headerMenuRect !== null ? {
+            top: headerMenuRect.top + "px",
+            left: headerMenuRect.left + "px",
+            width: headerMenuRect.width + "px",
+            maxHeight: headerMenuRect.maxHeight + "px"
+          } : undefined
+        },
+          h("section", { className: "dshRunnerHeaderGroup", "data-project-path": group.projectPath, style: { "--drr-group": projectColor.accent } },
+            h("div", { className: "dshRunnerHeaderGroupHead" },
+              h("span", { className: "dshRunnerHeaderGroupName", title: group.projectPath }, group.title),
+              h("span", { className: "dshRunnerHeaderGroupCount", title: "运行数 / 命令数" }, String(group.active) + " / " + String(group.items.length)),
+              group.external > 0 ? h("span", { className: "dshRunnerHeaderGroupIssue" }, "外部 " + String(group.external)) : null,
+              group.failed > 0 ? h("span", { className: "dshRunnerHeaderGroupIssue", "data-tone": "error" }, "异常 " + String(group.failed)) : null),
+            group.items.map(renderHeaderItem)),
+          group.external > 0 ? h("div", { className: "dshRunnerHeaderMenuHint" }, "外部实例为只读；接管或结束进程请在「运行」面板中确认。") : null,
+          actionError !== null && actionError !== undefined
+            ? h("div", { className: "dshRunnerHeaderMenuError", role: "status" }, actionError.message)
+            : null);
+        return h("div", {
+          key: group.key,
+          className: "dshRunnerHeaderGroupWrap",
+          "data-header-project": group.key
+        }, trigger, menu !== null && reactDom !== null && typeof reactDom.createPortal === "function"
+          ? reactDom.createPortal(menu, document.body) : menu);
+      }
+
+      if (items.length === 0 || pos === null) return null;
       var headerFloat = h("div", {
+        ref: headerRootRef,
         className: "dshRunnerHeaderFloat",
         "data-dsh-runner-header": "1",
         style: {
           top: pos.top + "px",
           left: pos.left + "px",
           maxWidth: (typeof pos.maxWidth === "number" ? pos.maxWidth : 600) + "px"
-        },
-        "aria-label": "运行状态"
-      },
-        items.map(function (item) {
-          var statusText = item.status === "external" ? "外部运行中" : runnerStatusText(item.status);
-          var itemError = actionError !== null && actionError !== undefined && actionError.key === item.key ? actionError.message : "";
-          var projectLabel = shortProject(item.projectPath);
-          var projectColor = projectColorOf(item.projectPath, uiStateCache !== null && uiStateCache !== undefined ? uiStateCache.projectColors : undefined);
-          var actions = headerActionsFor(item.status, item.hasRunner, item.external);
-          var itemBusy = actionKey === item.key;
-          var tooltip = (projectLabel === "" ? "" : projectLabel + " · ") + item.title + " · " + statusText
-            + (item.ports.length > 0 ? " · 端口 " + item.ports.join("、") : "")
-            + (itemError === "" ? "" : " · " + itemError);
-          function actionButton(action, iconName, label, size) {
-            return h("button", {
-              type: "button",
-              className: "dshRunnerHeaderBtn",
-              "data-action": action,
-              title: label,
-              "aria-label": label + "：" + item.title,
-              disabled: itemBusy,
-              onClick: function (event) {
-                event.stopPropagation();
-                runHeaderAction(item, action);
-              }
-            }, itemBusy ? null : limobIcon(iconName, size));
-          }
-          return h("span", {
-            key: item.key,
-            className: "dshRunnerHeaderChip",
-            "data-status": item.status,
-            "data-busy": itemBusy ? "true" : "false",
-            style: { "--drr-chip": projectColor.accent },
-            "aria-label": tooltip,
-            onMouseEnter: function (event) { openHoverLog(item, event.currentTarget); },
-            onMouseLeave: scheduleHoverClose,
-            onFocus: function (event) { openHoverLog(item, event.currentTarget); },
-            onBlur: scheduleHoverClose
-          },
-            h("span", { className: "dshRunnerDot", "data-status": item.status }),
-            h("span", { className: "dshRunnerHeaderName" }, item.label !== undefined ? item.label : item.title),
-            h("span", {
-              className: "dshRunnerHeaderState",
-              "data-status": itemError === "" ? item.status : "failed"
-            }, itemError === "" ? statusText : "失败"),
-            h("span", { className: "dshRunnerHeaderActions" },
-              actions.start ? actionButton("start", "play", "启动", 10) : null,
-              actions.stop ? actionButton("stop", "stop", "停止", 9) : null,
-              actions.restart ? actionButton("restart", "restart", "重启", 11) : null));
-        }));
+        }
+      }, headerGroups.map(renderHeaderGroupTrigger));
 
-      if (hover === null || hover === undefined || hoverPos === null) return headerFloat;
+      if (hover === null || hover === undefined || hoverPos === null) {
+        return h("div", { className: "dshRunnerLogBubbleHost", style: { display: "contents" } }, headerFloat, null);
+      }
 
       var shownItem = hoverItem !== null && hoverItem !== undefined ? hoverItem : hover;
       var shownStatus = shownItem.status === "external" ? "外部运行中" : runnerStatusText(shownItem.status);
@@ -4855,8 +5412,8 @@ window.__ModuleLoader__.load({
         className: "dshRunnerLogBubble",
         "data-dsh-runner-log-bubble": "1",
         style: { top: hoverPos.top + "px", left: hoverPos.left + "px", width: hoverPos.width + "px" },
-        onMouseEnter: cancelHoverClose,
-        onMouseLeave: scheduleHoverClose
+        onMouseEnter: function () {},
+        onMouseLeave: function () {}
       },
         h("div", { className: "dshRunnerLogBubbleHead" },
           h("span", { className: "dshRunnerDot", "data-status": shownItem.status }),
@@ -4874,7 +5431,8 @@ window.__ModuleLoader__.load({
                 onScroll: onHoverBodyScroll
               }, shownText)));
 
-      return h("div", { className: "dshRunnerLogBubbleHost", style: { display: "contents" } }, headerFloat, hoverBubble);
+      return h("div", { className: "dshRunnerLogBubbleHost", style: { display: "contents" } }, headerFloat,
+        reactDom !== null && typeof reactDom.createPortal === "function" ? reactDom.createPortal(hoverBubble, document.body) : hoverBubble);
     }
 
     // =====================================================================
@@ -5040,6 +5598,7 @@ window.__ModuleLoader__.load({
               h("span", { className: "dshLimobRunItemState", "data-status": rowStatus }, runnerStatusText(rowStatus)),
               " · " + String(command.command))),
           h("span", { className: "dshLimobRunRowActions" },
+            h(ResultAction, { command: command, projectPath: projectPath, status: rowStatus }),
             menuAction("start", "play", 12, "启动", busy !== null || rowActive),
             menuAction("stop", "stop", 11, "停止", busy !== null || !rowActive),
             menuAction("restart", "restart", 13, "重启", busy !== null)));
@@ -5169,11 +5728,13 @@ window.__ModuleLoader__.load({
     }
 
     exports.name = PLUGIN_NAME;
-    exports.inject = ["slots", "connection"];
+    exports.inject = ["slots", "connection", "contextMenus", "layout"];
     exports.apply = apply;
 
     // 仅给离线测试/CI 用的纯函数入口；DSH loader 只读 name/inject/apply。
     exports.__test = {
+      headerMenuPlacement: headerMenuPlacement,
+      openActionUrl: openActionUrl,
       stripAnsi: stripAnsi,
       formatUptime: formatUptime,
       formatBytes: formatBytes,

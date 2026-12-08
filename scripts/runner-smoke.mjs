@@ -25,7 +25,7 @@ import os from "node:os";
 import path from "node:path";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { monitorEventLoopDelay } from "node:perf_hooks";
-import { ProjectRunnerService, RunnerError, attributeProjectProcesses } from "../host-runner.js";
+import { ProjectRunnerService, RunnerError, attributeProjectProcesses, buildWindowFocusScript } from "../host-runner.js";
 
 const SNAPSHOT_KEYS = [
   "commandId",
@@ -138,6 +138,57 @@ const attributionBuckets = attributeProjectProcesses(attributionCommands, attrib
 assert.equal(attributionBuckets.length, 1, "只应归属到 cwd 下的命令，且排除托管进程");
 assert.equal(attributionBuckets[0].command.id, "c1");
 assert.deepEqual(attributionBuckets[0].processes.map((item) => item.pid), [100]);
+
+// Window focus tests use a native adapter stub: never foreground user windows.
+if (process.platform === "win32") {
+  let activated;
+  const focus = new ProjectRunnerService({ activateWindow: async (target) => { activated = target; } });
+  focus.initPromise = Promise.resolve();
+  const stamp = "2026-01-01T00:00:00.0000000+00:00";
+  const later = "2026-01-01T00:00:01.0000000+00:00";
+  const root = { parentPid: 1, createdAt: stamp, commandLine: "shell marker-focus", windowTitle: "" };
+  const child = { parentPid: 100, createdAt: later, commandLine: "app", windowTitle: "Demo app" };
+  let snapshot = new Map([[100, root], [101, child], [999, { ...child, parentPid: 1, windowTitle: "Demo app unrelated" }]]);
+  focus.probe = { snapshotFresh: async () => snapshot };
+  const record = { status: "running", pid: 100, marker: "marker-focus", external: false };
+  focus.records.set(focus.key("C:\\focus-test", "app"), record);
+  assert.deepEqual(await focus.focusWindow("C:\\focus-test", "app", "demo"), { focused: true, pid: 101, title: "Demo app" });
+  assert.deepEqual(activated.chain.map((entry) => entry.pid), [100, 101]);
+  snapshot = new Map([[100, root], [999, { ...child, parentPid: 1 }]]);
+  await assert.rejects(() => focus.focusWindow("C:\\focus-test", "app", "demo"), (e) => e.code === "window-not-found");
+  snapshot = new Map([[100, { ...root, commandLine: "different process" }], [101, child]]);
+  await assert.rejects(() => focus.focusWindow("C:\\focus-test", "app", "demo"), (e) => e.code === "process-changed");
+  record.external = true;
+  record.pidCreatedAt = stamp;
+  snapshot = new Map([[100, root], [101, child]]);
+  await focus.focusWindow("C:\\focus-test", "app", "demo");
+  assert.equal(activated.marker, "");
+  record.pidCreatedAt = "";
+  await assert.rejects(() => focus.focusWindow("C:\\focus-test", "app", "demo"), (e) => e.code === "process-changed");
+  record.pidCreatedAt = later;
+  await assert.rejects(() => focus.focusWindow("C:\\focus-test", "app", "demo"), (e) => e.code === "process-changed");
+  record.pidCreatedAt = "2026-01-01T00:00:00.0000001+00:00";
+  await assert.rejects(() => focus.focusWindow("C:\\focus-test", "app", "demo"), (e) => e.code === "process-changed", "creation identity must retain sub-millisecond precision");
+  record.pidCreatedAt = stamp;
+  focus.activateWindow = async () => { throw new RunnerError("window-focus-failed", "foreground denied", {}); };
+  await assert.rejects(() => focus.focusWindow("C:\\focus-test", "app", "demo"), (e) => e.code === "window-focus-failed");
+  snapshot = new Map([[100, { ...root, createdAt: later }], [101, { ...child, createdAt: stamp }]]);
+  record.pidCreatedAt = later;
+  await assert.rejects(() => focus.focusWindow("C:\\focus-test", "app", "demo"), (e) => e.code === "window-not-found");
+  record.status = "stopped";
+  await assert.rejects(() => focus.focusWindow("C:\\focus-test", "app", "demo"), (e) => e.code === "not-running");
+  const payload = { chain: activated.chain, marker: "", titleContains: "'; Start-Process calc; #" };
+  const script = buildWindowFocusScript(payload);
+  assert.equal(script.includes(payload.titleContains), false, "config text must never become shell source");
+  assert.match(script, /GetForegroundWindow\(\) -ne \$handle/);
+  assert.match(script, /GetWindowThreadProcessId/);
+  assert.match(script, /ToUniversalTime\(\).Ticks/);
+}
+
+if (process.argv.includes("--focus-only")) {
+  console.log(JSON.stringify({ ok: true, focusAdapterTests: process.platform === "win32", nativeWindowsActivated: false }));
+  process.exit(0);
+}
 
 const dir = await mkdtemp(path.join(os.tmpdir(), "dsh-runner-smoke-"));
 const projectRoot = path.join(dir, "project");

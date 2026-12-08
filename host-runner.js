@@ -786,6 +786,34 @@ export function attributeProjectProcesses(commands, snapshot, managedPids, scope
   return [...buckets.values()];
 }
 
+/** Fixed native program; config values cross the boundary as base64 JSON, never shell source. */
+export function buildWindowFocusScript(target) {
+  // Prefix timestamps so newer PowerShell ConvertFrom-Json cannot coerce ISO strings and lose fractional precision.
+  const payload = { ...target, chain: target.chain.map((entry) => ({ ...entry, createdAt: "time:" + entry.createdAt })) };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$target = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "')) | ConvertFrom-Json",
+    "$sig = '[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); [DllImport(\"user32.dll\")] public static extern bool IsWindowVisible(IntPtr h); [DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr h, int n);'",
+    "Add-Type -MemberDefinition $sig -Name Window -Namespace DshRunner -ErrorAction Stop",
+    "$p = Get-Process -Id ([int]$target.chain[-1].pid) -ErrorAction Stop",
+    "$p.Refresh()",
+    "$handle = $p.MainWindowHandle",
+    "if ($handle -eq [IntPtr]::Zero -or -not [DshRunner.Window]::IsWindowVisible($handle) -or $p.MainWindowTitle.IndexOf([string]$target.titleContains, [StringComparison]::OrdinalIgnoreCase) -lt 0) { throw '没有匹配的可见主窗口' }",
+    // Run identity checks after obtaining the handle and immediately before activation.
+    "foreach ($expected in $target.chain) { $live = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$expected.pid); if (-not $live -or -not $live.CreationDate -or $live.CreationDate.ToUniversalTime().Ticks -ne ([DateTime]::Parse(([string]$expected.createdAt).Substring(5))).ToUniversalTime().Ticks -or [int]$live.ParentProcessId -ne [int]$expected.parentPid) { throw '进程身份或父进程已变化' }; if ($expected.pid -eq $target.chain[0].pid -and $target.marker -and ([string]$live.CommandLine).IndexOf([string]$target.marker, [StringComparison]::Ordinal) -lt 0) { throw '托管进程标记已变化' } }",
+    "[uint32]$owner = 0; $null = [DshRunner.Window]::GetWindowThreadProcessId($handle, [ref]$owner); if ($owner -ne [uint32]$target.chain[-1].pid) { throw '窗口归属已变化' }",
+    "$null = [DshRunner.Window]::ShowWindowAsync($handle, 9)",
+    "$null = [DshRunner.Window]::SetForegroundWindow($handle)",
+    "if ([DshRunner.Window]::GetForegroundWindow() -ne $handle) { throw 'Windows 未允许将该窗口切到前台' }"
+  ].join("\n");
+}
+
+async function activateManagedWindow(target) {
+  const result = await runCommand(await resolvePowerShell(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", buildWindowFocusScript(target)], { timeoutMs: 15000 });
+  if (result.code !== 0) throw new RunnerError("window-focus-failed", result.stderr.trim() || result.stdout.trim() || "无法将窗口切到前台", {});
+}
+
 /** 一个项目路径下，一个命令最多一个进程；状态跨 Host 重启保留。 */
 export class ProjectRunnerService {
   constructor(options = {}) {
@@ -798,6 +826,7 @@ export class ProjectRunnerService {
     this.lastRefreshAt = 0;
     // 系统探测采样器：异步 + 单飞 + TTL，所有进程/端口查询的唯一入口。
     this.probe = probe;
+    this.activateWindow = options.activateWindow || activateManagedWindow;
   }
 
   key(projectPath, commandId) {
@@ -1976,6 +2005,55 @@ export class ProjectRunnerService {
       if (current === 0) break;
     }
     return { managed: false };
+  }
+
+  /** Focus only a freshly verified live managed tree; persisted treePids are never authority. */
+  async focusWindow(projectPath, commandId, titleContains) {
+    await this.init();
+    if (process.platform !== "win32") throw new RunnerError("unsupported-platform", "窗口前置目前仅支持 Windows", {});
+    const needle = typeof titleContains === "string" ? titleContains.trim().toLowerCase() : "";
+    if (needle === "" || needle.length > 160 || /[\u0000-\u001f\u007f]/.test(needle)) throw new RunnerError("bad-request", "窗口标题匹配文本不合法", {});
+    const record = this.records.get(this.key(projectPath, commandId));
+    const running = () => this.records.get(this.key(projectPath, commandId)) === record
+      && record?.status === "running" && record.stopRequested !== true && record.finished !== true;
+    if (!running() || !Number.isInteger(record.pid) || record.pid <= 0) {
+      throw new RunnerError("not-running", "命令当前没有可前置的托管进程", { commandId });
+    }
+    let snapshot;
+    try { snapshot = await this.probe.snapshotFresh(); }
+    catch (error) { throw new RunnerError("window-probe-failed", "无法读取当前进程与窗口列表：" + messageOf(error), { commandId }); }
+    const root = snapshot.get(record.pid);
+    const validTime = (info) => typeof info?.createdAt === "string" && Number.isFinite(Date.parse(info.createdAt));
+    const rootMatches = validTime(root) && (record.external === true
+      ? validTime({ createdAt: record.pidCreatedAt }) && record.pidCreatedAt === root.createdAt
+      : typeof record.marker === "string" && record.marker !== "" && typeof root.commandLine === "string" && root.commandLine.includes(record.marker));
+    if (!running() || !rootMatches) throw new RunnerError("process-changed", "托管进程身份已变化，已取消窗口前置", { commandId, pid: record.pid });
+    const matches = [];
+    for (const pid of collectTreePids(record.pid, snapshot)) {
+      const info = snapshot.get(pid);
+      if (!validTime(info) || typeof info.windowTitle !== "string" || !info.windowTitle.toLowerCase().includes(needle)) continue;
+      const chain = [];
+      const seen = new Set();
+      let current = pid;
+      while (!seen.has(current)) {
+        seen.add(current);
+        const entry = snapshot.get(current);
+        if (!validTime(entry)) break;
+        chain.unshift({ pid: current, parentPid: entry.parentPid, createdAt: entry.createdAt });
+        if (current === record.pid) break;
+        const parent = snapshot.get(entry.parentPid);
+        // A reused parent PID cannot establish ancestry for an older child.
+        if (!validTime(parent) || Date.parse(parent.createdAt) > Date.parse(entry.createdAt)) break;
+        current = entry.parentPid;
+      }
+      if (chain[0]?.pid === record.pid) matches.push({ pid, title: info.windowTitle, chain });
+    }
+    matches.sort((a, b) => (a.pid === record.pid ? 0 : 1) - (b.pid === record.pid ? 0 : 1) || a.pid - b.pid);
+    const chosen = matches[0];
+    if (chosen === undefined) throw new RunnerError("window-not-found", "托管进程树中没有匹配的可见主窗口", { commandId, pid: record.pid, titleContains });
+    if (!running()) throw new RunnerError("not-running", "命令已停止，已取消窗口前置", { commandId });
+    await this.activateWindow({ chain: chosen.chain, marker: record.external === true ? "" : record.marker, titleContains: titleContains.trim() });
+    return { focused: true, pid: chosen.pid, title: chosen.title };
   }
 
   logPathFor(projectPath, commandId) {

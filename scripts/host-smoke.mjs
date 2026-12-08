@@ -69,6 +69,32 @@ try {
   assert.equal(base.enabled, true);
   assert.match(base.id, /^cmd-[a-z0-9]+-[a-z0-9]+$/);
 
+  // Optional open actions preserve legacy commands and reject executable/non-HTTP targets.
+  assert.equal(base.openAction, null);
+  const actionBase = { title: "open", command: "echo", scope: "global", cwd: "", ports: [8123] };
+  for (const openAction of [null, { type: "url", urlTemplate: "http://localhost:{port}/app" }, { type: "window", titleContains: "My app ' 窗口" }]) {
+    const result = createCommand(defaultConfig(), { ...actionBase, openAction });
+    assert.deepEqual(result.command.openAction, openAction);
+    const actionPath = path.join(dir, "action.json");
+    await saveConfigFile(actionPath, result.config);
+    assert.deepEqual((await loadConfig(actionPath)).config.commands[0].openAction, openAction);
+    assert.equal(updateCommand(result.config, result.command.id, { openAction: null }).command.openAction, null);
+  }
+  const invalidActions = [
+    "http://localhost", { type: "shell", command: "calc" },
+    { type: "url", urlTemplate: "javascript:alert(1)" },
+    { type: "url", urlTemplate: "file:///C:/test" },
+    { type: "url", urlTemplate: "https://name:secret@example.com" },
+    { type: "url", urlTemplate: "http://localhost:{other}" },
+    { type: "url", urlTemplate: "http://localhost:{port" },
+    { type: "url", urlTemplate: "http://local\nhost" },
+    { type: "window", titleContains: " " }, { type: "window", titleContains: "x\u007f" }
+  ];
+  for (const openAction of invalidActions) assert.equal(normalizeCommand({ ...actionBase, openAction }), null);
+  assert.equal(normalizeCommand({ ...actionBase, ports: [], openAction: { type: "url", urlTemplate: "http://localhost:{port}" } }), null);
+  assert.equal(normalizeCommand({ ...actionBase, ports: [8123, 8124], openAction: { type: "url", urlTemplate: "http://localhost:{port}" } }), null);
+  assert.ok(normalizeCommand({ ...actionBase, ports: [8123, 8124], readyPort: 8124, openAction: { type: "url", urlTemplate: "http://localhost:{port}" } }));
+
   // 未知/旧字段被忽略，不保留、不回写
   const legacy = normalizeCommand({
     title: "旧命令",

@@ -7,7 +7,7 @@
 //   - 配置文件固定 ~/.dsh/dsh-runner/commands.json，没有环境变量覆盖、没有旧路径迁移。
 //   - 加载时非法命令丢弃并返回错误说明（由 Host 记日志）；保存时整份配置必须合法，非法直接抛错。
 //   - 归一化时忽略未知字段（旧文件里的 terminalTitle/utf8CodePage/longRunning 等直接丢弃，不回写）。
-//   - 可选字段的缺省值不是兼容分支：env/ports/readyPort/readyTimeoutMs/dependsOn/enabled。
+//   - 可选字段有明确缺省值：env/ports/readyPort/readyTimeoutMs/openAction/dependsOn/enabled。
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -116,6 +116,48 @@ function normalizeReadyTimeoutMs(raw) {
   return { readyTimeoutMs: raw };
 }
 
+/** 可选的运行后动作。只接受受限 URL 模板或窗口标题匹配，不执行任意命令。 */
+function normalizeOpenAction(raw, ports, readyPort) {
+  if (raw === undefined || raw === null) return { openAction: null };
+  if (!isPlainObject(raw)) return { error: "openAction 必须是 url/window 对象或 null" };
+  if (raw.type === "url") {
+    if (typeof raw.urlTemplate !== "string") return { error: "openAction.urlTemplate 必须是字符串" };
+    const urlTemplate = raw.urlTemplate.trim();
+    if (urlTemplate === "" || urlTemplate.length > 2048 || /[\u0000-\u0020\u007f]/.test(urlTemplate) || !/^https?:\/\//i.test(urlTemplate)) return { error: "网页 URL 模板必须是 1–2048 个字符的 HTTP(S) URL，且不能含空白或控制字符" };
+    const matches = [...urlTemplate.matchAll(/\{([^{}]*)\}/g)];
+    if (matches.some((match) => match[1] !== "port") || /[{}]/.test(urlTemplate.replace(/\{port\}/g, ""))) {
+      return { error: "URL 模板只支持 {port} 占位符" };
+    }
+    let port = readyPort;
+    if (urlTemplate.includes("{port}")) {
+      if (!Number.isInteger(port)) {
+        if (ports.length !== 1 || ports[0] < 1) return { error: "URL 使用 {port} 时需要 readyPort 或且仅一个非零声明端口" };
+        port = ports[0];
+      }
+      if (port < 1 || port > MAX_PORT) return { error: "URL 模板中的端口必须是 1–65535" };
+    }
+    let parsed;
+    try {
+      parsed = new URL(urlTemplate.replace(/\{port\}/g, String(Number.isInteger(port) ? port : 3000)));
+    } catch (error) {
+      return { error: "网页 URL 模板必须是有效的绝对 URL" };
+    }
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username !== "" || parsed.password !== "") {
+      return { error: "打开网页只支持不含凭据的 HTTP 或 HTTPS URL" };
+    }
+    return { openAction: { type: "url", urlTemplate: urlTemplate } };
+  }
+  if (raw.type === "window") {
+    if (typeof raw.titleContains !== "string") return { error: "openAction.titleContains 必须是字符串" };
+    const titleContains = raw.titleContains.trim();
+    if (titleContains === "" || titleContains.length > 160 || /[\u0000-\u001f\u007f]/.test(titleContains)) {
+      return { error: "窗口标题匹配文本必须是 1–160 个可见字符" };
+    }
+    return { openAction: { type: "window", titleContains: titleContains } };
+  }
+  return { error: "openAction.type 必须是 url 或 window" };
+}
+
 function normalizeDependsOn(raw, selfId) {
   if (raw === undefined || raw === null) return { dependsOn: [] };
   if (!Array.isArray(raw)) return { error: "dependsOn 必须是命令 id 数组" };
@@ -191,6 +233,8 @@ function normalizeCommandDetailed(raw, allCommands) {
   if (readyPortResult.error !== undefined) return { error: readyPortResult.error };
   const timeoutResult = normalizeReadyTimeoutMs(raw.readyTimeoutMs);
   if (timeoutResult.error !== undefined) return { error: timeoutResult.error };
+  const openActionResult = normalizeOpenAction(raw.openAction, portsResult.ports, readyPortResult.readyPort);
+  if (openActionResult.error !== undefined) return { error: openActionResult.error };
   const dependsResult = normalizeDependsOn(raw.dependsOn, id);
   if (dependsResult.error !== undefined) return { error: dependsResult.error };
 
@@ -215,6 +259,7 @@ function normalizeCommandDetailed(raw, allCommands) {
       ports: portsResult.ports,
       readyPort: readyPortResult.readyPort,
       readyTimeoutMs: timeoutResult.readyTimeoutMs,
+      openAction: openActionResult.openAction,
       dependsOn: dependsResult.dependsOn
     }
   };
@@ -496,6 +541,7 @@ export function createCommand(config, input, workspacePath) {
     ports: input.ports,
     readyPort: input.readyPort,
     readyTimeoutMs: input.readyTimeoutMs,
+    openAction: input.openAction,
     dependsOn: input.dependsOn
   };
   const detailed = normalizeCommandDetailed(candidate, config.commands);
