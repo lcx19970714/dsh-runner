@@ -43,7 +43,8 @@ window.__ModuleLoader__.load({
     // 一、常量
     // =====================================================================
     var PLUGIN_NAME = "dsh-runner";
-    var PLUGIN_VERSION = "0.27.0";
+    var PLUGIN_VERSION = "0.28.0";
+    var STYLE_ID = "dsh-limob-runner-css";
 
     // 左侧导航面板 / main 面板的稳定 id。
     var PANEL_ID = "dsh-runner";
@@ -79,9 +80,8 @@ window.__ModuleLoader__.load({
     var hostConnection = null;
 
     // =====================================================================
-    // 二、样式（factory 阶段注入一次，模块系统会随插件卸载清理）
+    // 二、样式（apply 内以 ctx.effect 安装，插件卸载时清理）
     // =====================================================================
-    var STYLE_ID = "dsh-limob-runner-css";
     var CSS = `
 /* ============================================================================
  * dsh-runner 视觉系统（0.26.0）
@@ -1293,18 +1293,6 @@ window.__ModuleLoader__.load({
   }
 }
 `;
-
-    function ensureStyles() {
-      if (typeof document === "undefined") return;
-      if (document.getElementById(STYLE_ID) !== null) return;
-      var style = document.createElement("style");
-      style.id = STYLE_ID;
-      style.textContent = CSS;
-      document.head.appendChild(style);
-    }
-
-    // factory 阶段注入，模块系统认领并在插件卸载时清理。
-    ensureStyles();
 
     // =====================================================================
     // 三、通用小工具
@@ -4277,8 +4265,7 @@ window.__ModuleLoader__.load({
             primaryAction,
             secondaryAction,
             菜单目标 === undefined ? null : props.renderFactorySlot("contextMenu.button", {
-              target: 菜单目标, label: "更多操作：" + command.title,
-              className: "dshLimobIconBtn", size: "sm"
+              target: 菜单目标, label: "更多操作：" + command.title, size: "sm"
             })));
       }
 
@@ -5678,6 +5665,16 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       runtimeCtx = ctx;
+      ctx.effect(function () {
+        if (typeof document === "undefined" || document.head === null) return;
+        var style = document.createElement("style");
+        style.id = STYLE_ID;
+        style.textContent = CSS;
+        document.head.appendChild(style);
+        return function () {
+          if (style.parentNode !== null) style.parentNode.removeChild(style);
+        };
+      }, "dsh-runner stylesheet");
       try {
         hostConnection = typeof ctx.get === "function" ? ctx.get("connection") : undefined;
       } catch (_error) {

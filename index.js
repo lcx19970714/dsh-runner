@@ -532,6 +532,7 @@ function registerRpc(ctx, runner, logger) {
 function registerConfigTool(ctx, logger) {
   ctx.tools.register(defineTool({
     name: "dsh_runner_config",
+    host: "independent",
     description:
       "Manage dsh-runner launch commands (the commands shown in the run panel and the composer's Run menu). "
       + "action=list to inspect, create to add one, update to edit, delete to remove, reorder to change order. "
@@ -541,7 +542,8 @@ function registerConfigTool(ctx, logger) {
       + "env is a JSON object of string values; ports lists the TCP ports the command listens on; "
       + "readyPort (must be one of ports) makes dsh-runner wait until that port accepts connections; "
       + "readyTimeoutMs defaults to 120000; dependsOn lists ids of commands that must be started first. "
-      + "This Tool only saves configuration — it does not execute anything. Use dsh_runner_run to start or stop long-running services (not terminal tools).",
+      + "This Tool only saves configuration — it does not execute anything. Use dsh_runner_run to start or stop long-running services (not terminal tools). "
+      + "The configuration and process manager run on the local DSH Host and do not follow a selected remote execution host.",
     parameters: {
       action: {
         type: "string",
@@ -645,6 +647,7 @@ function registerConfigTool(ctx, logger) {
 function registerRunTool(ctx, runner, logger) {
   ctx.tools.register(defineTool({
     name: "dsh_runner_run",
+    host: "independent",
     description:
       "Start/stop/inspect long-running project services managed by dsh-runner. "
       + "action=status shows the project's runners; start/stop/restart operate one command; "
@@ -660,7 +663,8 @@ function registerRunTool(ctx, runner, logger) {
       + "Use this Tool to start and stop long-running services (dev servers, watchers, backends). "
       + "Do NOT use terminal tools for long-running services — terminal tools are for short-lived commands; "
       + "services started in a terminal die with the tool session and have no managed log/port diagnostics. "
-      + "Commands are configured with dsh_runner_config. projectPath defaults to the workspace that owns the current session.",
+      + "Commands are configured with dsh_runner_config. projectPath defaults to the workspace that owns the current session. "
+      + "The process manager starts services on the local DSH Host and does not follow a selected remote execution host.",
     parameters: {
       action: {
         type: "string",
@@ -748,7 +752,7 @@ function registerRunTool(ctx, runner, logger) {
           throw new Error("killPort 的 pid 必须是正整数");
         }
         const result = await runner.killPort(projectPath, args.port, args.pid === undefined || args.pid === null ? undefined : args.pid);
-        return { killed: result.killed, pid: result.pid, occupant: result.occupant };
+        return jsonSafe({ killed: result.killed, pid: result.pid, occupant: result.occupant });
       }
       if (args.action === "adopt" || args.action === "release") {
         const commandId = typeof args.commandId === "string" ? args.commandId.trim() : "";

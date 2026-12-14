@@ -1,8 +1,8 @@
-// dsh-runner 0.27.0 的离线冒烟测试（CI 与本地都用它）。
+// dsh-runner 0.28.0 的离线冒烟测试（CI 与本地都用它）。
 //
 // 覆盖（SPEC 第 5 节 smoke 要求）：
 // 1. 用假的 window.__ModuleLoader__ / react / localStorage 执行 client.js，确认模块 id 与注入；
-// 2. client.js 的 PLUGIN_VERSION 与 package.json version 一致（0.27.0）；
+// 2. client.js 的 PLUGIN_VERSION 与 package.json version 一致（0.28.0）；
 // 3. slot 注册集合恰为 6 个：conversation.composer.dock / main / sidebar.panellist /
 //    settings.section / plugins.detail.badge / plugins.detail.section；
 // 4. __test 纯函数断言：stripAnsi / formatUptime / formatBytes / commandMatchesProject /
@@ -21,6 +21,14 @@ const source = fs.readFileSync(path.join(root, "client.js"), "utf8");
 
 // ---- 1. 假 window.__ModuleLoader__ ----
 let registration = null;
+const documentStyles = [];
+globalThis.document = {
+  head: {
+    appendChild(style) { style.parentNode = this; documentStyles.push(style); },
+    removeChild(style) { documentStyles.splice(documentStyles.indexOf(style), 1); style.parentNode = null; }
+  },
+  createElement(tag) { assert.equal(tag, "style"); return { id: "", textContent: "", parentNode: null }; }
+};
 globalThis.window = {
   __ModuleLoader__: {
     load(value) {
@@ -86,7 +94,7 @@ assert.deepEqual(
 const versionMatch = /var PLUGIN_VERSION = "([^"]+)";/.exec(source);
 assert.ok(versionMatch !== null, "client.js 必须有 PLUGIN_VERSION 常量");
 assert.equal(versionMatch[1], manifest.version, "PLUGIN_VERSION 必须与 package.json version 一致");
-assert.equal(manifest.version, "0.27.0", "目标版本是 0.27.0");
+assert.equal(manifest.version, "0.28.0", "目标版本是 0.28.0");
 
 // Menu placement uses viewport coordinates; verify each edge and bottom flip.
 for (const [rect, w, h] of [
@@ -281,7 +289,13 @@ assert.deepEqual(
 
 // ---- 5. apply 注册（slot 集合必须与契约一致）----
 const registered = [];
+const effects = [];
 const ctx = {
+  effect(callback) {
+    const dispose = callback();
+    if (typeof dispose === "function") effects.push(dispose);
+    return () => {};
+  },
   slots: {
     inject(key, callback) {
       const dispose = callback();
@@ -299,6 +313,9 @@ const ctx = {
   logger: { error() {} }
 };
 moduleExports.apply(ctx);
+assert.equal(documentStyles.length, 1, "apply must install package styles exactly once");
+assert.equal(documentStyles[0].id, "dsh-limob-runner-css");
+assert.match(documentStyles[0].textContent, /\.dshRunnerPage/);
 
 assert.deepEqual(
   registered.map((entry) => entry.options.name).sort(),
@@ -379,6 +396,9 @@ const badge = bySlot("plugins.detail.badge").component;
 const section = bySlot("plugins.detail.section").component;
 assert.equal(badge({ subject: { kind: "bundle", pkg: { name: "other" } } }), null);
 assert.equal(section({ subject: { kind: "bundle", pkg: { name: "other" } } }), null);
+
+for (const dispose of effects.reverse()) dispose();
+assert.equal(documentStyles.length, 0, "disposing the client effect must remove package styles");
 
 console.log(JSON.stringify({
   ok: true,

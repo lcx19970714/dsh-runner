@@ -70,13 +70,19 @@ async function harness({ status = "stopped", failDelete = false, failStatus = fa
       : {};
     return { ok: true, value };
   } } };
+  const styles = [];
   const sandbox = { window: { __ModuleLoader__: { load(value) { registration = value; } } }, console,
+    document: {
+      head: { appendChild(style) { style.parentNode = this; styles.push(style); }, removeChild(style) { styles.splice(styles.indexOf(style), 1); style.parentNode = null; } },
+      createElement(tag) { assert.equal(tag, "style"); return { id: "", textContent: "", parentNode: null }; }
+    },
     // Timers deliberately never fire: execute initial effects only, not polling loops.
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {} };
   vm.runInNewContext(source, sandbox, { filename: "client.js" });
   const exports = registration.factory((name) => { if (name === "react") return react; throw new Error("unsupported module " + name); });
   assert.ok(exports.inject.includes("contextMenus"), "client must inject DSH contextMenus");
   exports.apply({
+    effect(callback) { const dispose = callback(); if (typeof dispose === "function") disposers.push(dispose); return () => {}; },
     get: (name) => name === "connection" ? connection : undefined,
     logger: { error() {} },
     contextMenus: {
@@ -88,6 +94,7 @@ async function harness({ status = "stopped", failDelete = false, failStatus = fa
       register(options, component) { slots.push({ options, component }); return () => {}; }
     }
   });
+  assert.equal(styles.length, 1, "client effect installs the stylesheet");
   const page = slots.find((item) => item.options.name === "main").component;
   const props = {
     useSessions: () => ({ byId: { test: { id: "test", cwd: projectPath, retainedBy: { mainView: 1 } } } }),
@@ -112,7 +119,7 @@ async function harness({ status = "stopped", failDelete = false, failStatus = fa
     getConfig: () => config, getUi: () => uiState,
     setRunners(next) { runners = next; },
     open() { const item = menus[0].resolve(target().value)[0]; assert.equal(item.disabled, false); item.run(); },
-    dispose() { disposers.reverse().forEach((fn) => fn()); }
+    dispose() { disposers.reverse().forEach((fn) => fn()); assert.equal(styles.length, 0, "client disposal removes stylesheet"); }
   };
 }
 
@@ -127,6 +134,7 @@ const completed = [];
   assert.equal(h.target().value.projectPath, projectPath);
   const more = nodes(h.row(), (node) => node.props.name === "contextMenu.button")[0];
   assert.ok(more, "row exposes visible DSH more button");
+  assert.equal(more.props.className, undefined, "the context-menu button no longer accepts caller className");
   assert.deepEqual(more.props.target, h.target(), "right-click and more button bind same item");
   assert.ok(more.props.label.includes(command.title));
   h.open(); await h.render();
