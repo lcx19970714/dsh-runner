@@ -121,7 +121,31 @@ function getHostService(source, key) {
  * 会让命令只在那个子目录会话里出现。因此优先从 workspaceRegistry 反查
  * 包含该 session 的工作区，取不到再回退 cwd。
  */
-function sessionWorkspacePath(exec, ctx) {
+
+/**
+ * 读取工作区的「主目录」。
+ *
+ * DSH 0.4 起 Workspace 不再带 path：目录属于工作区的默认环境，必须通过
+ * registry.environments.mainDirectory(workspace.defaultEnvironmentId) 读取。
+ * 旧的 workspace.path 仅作为旧注册表/测试替身的回退保留。
+ */
+export function workspaceMainDirectory(registry, workspace) {
+  if (workspace === undefined || workspace === null) return undefined;
+  const environments = registry !== undefined && registry !== null ? registry.environments : undefined;
+  const environmentId = typeof workspace.defaultEnvironmentId === "string" ? workspace.defaultEnvironmentId : "";
+  if (environmentId !== "" && environments !== undefined && environments !== null
+    && typeof environments.mainDirectory === "function") {
+    try {
+      const directory = environments.mainDirectory(environmentId);
+      if (typeof directory === "string" && directory.trim() !== "") return directory;
+    } catch (error) {
+      // 环境记录不可用或服务尚未就绪：交给调用方回退（旧字段或会话 cwd）。
+    }
+  }
+  return typeof workspace.path === "string" && workspace.path !== "" ? workspace.path : undefined;
+}
+
+export function sessionWorkspacePath(exec, ctx) {
   const header = exec !== undefined && exec !== null && exec.agent !== undefined && exec.agent !== null && exec.agent.session !== undefined
     ? exec.agent.session.header
     : undefined;
@@ -146,16 +170,16 @@ function sessionWorkspacePath(exec, ctx) {
       const owner = workspaces.find((workspace) => {
         return workspace !== null && workspace !== undefined && Array.isArray(workspace.sessionIds)
           && workspace.sessionIds.indexOf(sessionId) !== -1
-          && typeof workspace.path === "string" && workspace.path !== "";
+          && workspaceMainDirectory(registry, workspace) !== undefined;
       });
-      if (owner !== undefined) return owner.path;
+      if (owner !== undefined) return workspaceMainDirectory(registry, owner);
     }
     if (cwd !== "") {
       const byPath = workspaces.find((workspace) => {
-        return workspace !== null && workspace !== undefined && typeof workspace.path === "string"
-          && normalizePath(workspace.path) === normalizePath(cwd);
+        const directory = workspaceMainDirectory(registry, workspace);
+        return directory !== undefined && normalizePath(directory) === normalizePath(cwd);
       });
-      if (byPath !== undefined) return byPath.path;
+      if (byPath !== undefined) return workspaceMainDirectory(registry, byPath);
     }
   }
   return cwd !== "" ? cwd : undefined;

@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
     // 一、常量
     // =====================================================================
     var PLUGIN_NAME = "dsh-runner";
-    var PLUGIN_VERSION = "0.28.0";
+    var PLUGIN_VERSION = "0.29.0";
     var STYLE_ID = "dsh-limob-runner-css";
 
     // 左侧导航面板 / main 面板的稳定 id。
@@ -812,11 +812,12 @@ window.__ModuleLoader__.load({
 
 .dshRunnerRow {
   display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 9px 8px 9px 11px;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 9px 8px 9px 10px;
   border-bottom: 1px solid var(--drr-line);
-  border-radius: 0;
+  border-radius: var(--drr-r-sm);
   min-width: 0;
   cursor: pointer;
   transition: background-color .12s var(--drr-ease), box-shadow .12s var(--drr-ease);
@@ -826,8 +827,10 @@ window.__ModuleLoader__.load({
 .dshRunnerRow:focus-visible { outline: 2px solid var(--drr-brand); outline-offset: -2px; }
 .dshRunnerRow:last-child { border-bottom-color: transparent; }
 .dshRunnerRow:hover { background: var(--drr-fill-1); }
-.dshRunnerRow[data-selected="true"] { background: var(--drr-fill-2); border-radius: var(--drr-r-sm); box-shadow: inset 0 0 0 1px var(--drr-line-2); }
+.dshRunnerRow:active { background: var(--drr-fill-2); }
+.dshRunnerRow[data-selected="true"] { background: color-mix(in srgb, var(--drr-brand) 7%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--drr-brand) 36%, var(--drr-line-2)); }
 .dshRunnerRow[data-disabled="true"] { opacity: .5; }
+.dshRunnerRow .dshRunnerDot { margin-top: 0; }
 .dshRunnerDot {
   flex: none;
   width: 7px;
@@ -846,8 +849,10 @@ window.__ModuleLoader__.load({
 .dshRunnerDot[data-status="failed"],
 .dshRunnerDot[data-status="exited"] { background: var(--drr-error); box-shadow: 0 0 0 3px color-mix(in srgb, var(--drr-error) 16%, transparent); }
 .dshRunnerRowMain { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
-.dshRunnerRowTitle { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.dshRunnerRowTitleText { font-size: 13px; font-weight: 500; line-height: 17px; color: var(--drr-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.dshRunnerRowTitle { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.dshRunnerRowTitleText { font-size: 13px; font-weight: 600; line-height: 18px; letter-spacing: -.005em; color: var(--drr-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.dshRunnerRowTitle .dshLimobTag { height: 16px; padding: 0 5px; border-color: var(--drr-line); color: var(--drr-text-3); font-size: 10px; }
+.dshRunnerRowTitle .dshRunnerTagExternal { height: 16px; font-size: 10px; }
 .dshRunnerState {
   display: inline-flex;
   align-items: center;
@@ -869,9 +874,17 @@ window.__ModuleLoader__.load({
 .dshRunnerState[data-status="external"] { background: color-mix(in srgb, var(--drr-warn) 13%, transparent); color: var(--drr-warn-ink); }
 .dshRunnerState[data-status="failed"],
 .dshRunnerState[data-status="exited"] { background: color-mix(in srgb, var(--drr-error) 12%, transparent); color: var(--drr-error-ink); }
-.dshRunnerRowMetaLine { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.dshRunnerRowCmd { flex: 1 1 auto; min-width: 0; font-family: var(--drr-mono); font-size: 11px; line-height: 15px; color: var(--drr-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.dshRunnerRowMeta { display: flex; align-items: center; gap: 6px; flex: none; min-width: 0; font-size: 11px; line-height: 14px; font-variant-numeric: tabular-nums; }
+.dshRunnerRowMetaLine { display: flex; align-items: center; gap: 8px; min-width: 0; padding-left: 15px; overflow: hidden; }
+.dshRunnerRowStatus { flex: none; font-size: 11px; font-weight: 500; line-height: 15px; color: var(--drr-text-3); white-space: nowrap; }
+.dshRunnerRowStatus[data-status="running"] { color: var(--drr-ok-ink); }
+.dshRunnerRowStatus[data-status="queued"] { color: var(--drr-text-2); }
+.dshRunnerRowStatus[data-status="starting"],
+.dshRunnerRowStatus[data-status="stopping"],
+.dshRunnerRowStatus[data-status="external"] { color: var(--drr-warn-ink); }
+.dshRunnerRowStatus[data-status="failed"],
+.dshRunnerRowStatus[data-status="exited"] { color: var(--drr-error-ink); }
+.dshRunnerRowMeta { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; overflow: hidden; font-size: 11px; line-height: 14px; font-variant-numeric: tabular-nums; }
+.dshRunnerRow .dshRunnerStatusText { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .dshRunnerStatusText { color: var(--drr-text-3); white-space: nowrap; }
 .dshRunnerStatusText[data-status="external"] { color: var(--drr-warn-ink); }
 .dshRunnerPort {
@@ -4197,8 +4210,13 @@ window.__ModuleLoader__.load({
           }
         },
           h("div", { className: "dshRunnerRowMain" },
-            h("div", { className: "dshRunnerRowTitle" },
-              h("span", { className: "dshRunnerRowTitleText", title: String(command.title) }, String(command.title)),
+            h("div", {
+              className: "dshRunnerRowTitle",
+              title: String(command.title)
+                + (typeof command.command === "string" && command.command !== "" ? "\n运行命令：" + command.command : "")
+            },
+              h("span", { className: "dshRunnerDot", "data-status": status, "aria-hidden": "true" }),
+              h("span", { className: "dshRunnerRowTitleText" }, String(command.title)),
               command.scope === "global" ? h("span", { className: "dshLimobTag" }, "全局") : null,
               disabled ? h("span", { className: "dshLimobTag" }, "已停用") : null,
               adoptedExternal
@@ -4206,11 +4224,10 @@ window.__ModuleLoader__.load({
                     className: "dshRunnerTagExternal",
                     title: "该实例不是本插件启动的，已纳入托管：可以停止/重启，但无法回放它的输出"
                   }, "外部接管")
-                : null,
-              h("span", { className: "dshRunnerState", "data-status": status }, runnerStatusText(status))),
+                : null),
             h("div", { className: "dshRunnerRowMetaLine" },
-              h("span", { className: "dshRunnerRowCmd", title: String(command.command) }, String(command.command)),
-              h("div", { className: "dshRunnerRowMeta" },
+              h("span", { className: "dshRunnerRowStatus", "data-status": status }, runnerStatusText(status)),
+              declaredPorts.length + extraPorts.length + missingPorts.length + meta.length === 0 ? null : h("div", { className: "dshRunnerRowMeta" },
                 declaredPorts.map(function (port) {
                   return h("span", { key: "declared-" + String(port), className: "dshRunnerPort", title: "声明端口 " + String(port) }, ":" + String(port));
                 }),

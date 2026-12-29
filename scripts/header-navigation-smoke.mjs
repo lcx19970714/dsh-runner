@@ -158,4 +158,24 @@ for (const failPanel of [false, true]) {
   h.dispose();
 }
 completed.push('single-click preview, action-double-click isolation, Enter/double-click navigation, selectPanel failure');
+{
+  const h = await harness();
+  h.api.request({ projectPath: A, commandId: 'one' });
+  const page = h.mount('Page'); await h.render(page, 5);
+  const rows = css(page.tree, 'dshRunnerRow');
+  assert.ok(rows.length >= 2, 'expanded project group must render its rows');
+  const textOf = (node) => typeof node === 'string' || typeof node === 'number' ? String(node)
+    : Array.isArray(node) ? node.map(textOf).join('')
+    : node && node.children ? node.children.map(textOf).join('') : '';
+  for (const row of rows) {
+    assert.equal(/echo (one|two|global)/.test(textOf(row)), false, 'runner list rows must not display the command text');
+    assert.equal(css(row, 'dshRunnerRowCmd').length, 0, 'legacy command text node must be gone');
+    assert.equal(css(row, 'dshRunnerRowStatus').length, 1, 'status is shown as quiet secondary text');
+    const title = css(row, 'dshRunnerRowTitle')[0];
+    assert.ok(title.children.some((child) => child && child.props && child.props.className === 'dshRunnerDot'), 'row title leads with a status dot');
+    assert.match(String(title.props.title), /运行命令：echo /, 'command remains reachable in the hover tooltip');
+  }
+  h.dispose();
+  completed.push('row hierarchy: no command preview in list, status dot + title, hover tooltip keeps command');
+}
 console.log(JSON.stringify({ ok: true, kind: 'offline behavior regression (not browser/visual verification)', completed }, null, 2));

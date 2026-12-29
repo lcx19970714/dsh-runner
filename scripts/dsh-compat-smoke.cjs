@@ -17,6 +17,7 @@ async function main() {
   const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-runner-compat-'));
   const priorHome = Object.fromEntries(['USERPROFILE', 'HOME', 'HOMEDRIVE', 'HOMEPATH'].map((key) => [key, process.env[key]]));
   let root;
+  const extraContexts = [];
   try {
     // os.homedir() on Windows reads USERPROFILE; also set the POSIX variables
     // so the same test remains isolated if the DSH runtime moves platforms.
@@ -172,6 +173,82 @@ async function main() {
     assert.equal(envelope.result.ok, true);
     assert.deepEqual(envelope.result.value.config.commands, []);
 
+    // DSH 0.4 workspace model: a Workspace has no `path`; its directory is the main
+    // directory of its default environment, read through
+    // workspaceRegistry.environments.mainDirectory(defaultEnvironmentId).
+    const ownerRoot = path.join(tempHome, 'workspaces', 'owner-root');
+    const cwdRoot = path.join(tempHome, 'workspaces', 'cwd-root');
+    const workspaceContext = new Context();
+    extraContexts.push(workspaceContext);
+    class WorkspaceRegistryStub extends Service {
+      constructor(ctx) {
+        super(ctx, 'workspaceRegistry');
+        this.environments = {
+          mainDirectory(id) {
+            if (id === 'env-owner') return ownerRoot;
+            if (id === 'env-cwd') return cwdRoot;
+            throw new Error(`unknown environment: ${String(id)}`);
+          }
+        };
+      }
+      list() {
+        return [
+          { id: 'ws-owner', title: 'owner', defaultEnvironmentId: 'env-owner', sessionIds: ['compat-session-owner'], createdAt: '', updatedAt: '' },
+          { id: 'ws-cwd', title: 'cwd', defaultEnvironmentId: 'env-cwd', sessionIds: ['compat-session-other'], createdAt: '', updatedAt: '' }
+        ];
+      }
+    }
+    await workspaceContext.plugin(WorkspaceRegistryStub);
+    assert.equal(workspaceContext.workspaceRegistry.list()[0].path, undefined, 'the 0.4 workspace frame must not carry a path');
+    assert.equal(host.workspaceMainDirectory(workspaceContext.workspaceRegistry, workspaceContext.workspaceRegistry.list()[0]), ownerRoot);
+    const ownerCwd = path.join(ownerRoot, 'subdir');
+    assert.equal(
+      host.sessionWorkspacePath({ agent: { session: { header: { id: 'compat-session-owner', cwd: ownerCwd } }, ctx: workspaceContext } }, workspaceContext),
+      ownerRoot,
+      'a session owned by a workspace resolves to the workspace default environment main directory, not its cwd'
+    );
+    assert.equal(
+      host.sessionWorkspacePath({ agent: { session: { header: { id: 'compat-session-unindexed', cwd: cwdRoot + path.sep } }, ctx: workspaceContext } }, workspaceContext),
+      cwdRoot,
+      'an unindexed session matches a workspace by normalized main directory'
+    );
+    assert.equal(
+      host.sessionWorkspacePath({ agent: { session: { header: { id: 'compat-session-unindexed', cwd: ownerCwd } }, ctx: workspaceContext } }, workspaceContext),
+      ownerCwd,
+      'without a workspace match the session cwd remains the fallback'
+    );
+
+    // Legacy registry stand-ins (or pre-0.4 data) still expose workspace.path.
+    assert.equal(host.workspaceMainDirectory({}, { path: 'C:\\legacy-workspace' }), 'C:\\legacy-workspace');
+    assert.equal(
+      host.workspaceMainDirectory(
+        { environments: { mainDirectory() { throw new Error('environment unavailable'); } } },
+        { defaultEnvironmentId: 'env-broken', path: 'C:\\legacy-workspace' }
+      ),
+      'C:\\legacy-workspace',
+      'a broken environment store falls back to the legacy workspace path'
+    );
+    assert.equal(host.workspaceMainDirectory(null, { defaultEnvironmentId: 'env-missing' }), undefined);
+
+    const brokenContext = new Context();
+    extraContexts.push(brokenContext);
+    class BrokenWorkspaceRegistryStub extends Service {
+      constructor(ctx) {
+        super(ctx, 'workspaceRegistry');
+        this.environments = { mainDirectory() { throw new Error('environment unavailable'); } };
+      }
+      list() {
+        return [{ id: 'ws-broken', defaultEnvironmentId: 'env-gone', sessionIds: ['compat-session-broken'] }];
+      }
+    }
+    await brokenContext.plugin(BrokenWorkspaceRegistryStub);
+    const brokenCwd = path.join(ownerRoot, 'broken-subdir');
+    assert.equal(
+      host.sessionWorkspacePath({ agent: { session: { header: { id: 'compat-session-broken', cwd: brokenCwd } }, ctx: brokenContext } }, brokenContext),
+      brokenCwd,
+      'an unreadable environment store falls back to the session cwd'
+    );
+
     const createdFiles = await fs.readdir(tempHome);
     assert.ok(createdFiles.includes('.dsh'), 'all plugin data must remain under the isolated temporary home');
     console.log(JSON.stringify({
@@ -180,9 +257,18 @@ async function main() {
       dshVersion: JSON.parse(await fs.readFile(path.join(installDir, 'package.json'), 'utf8')).version,
       tools: tools.map((tool) => tool.name).sort(),
       rpcRoutes: rootContext.get('connection').fetch ? 'registered through real Connection provider' : 'missing',
-      exercised: ['tool schema compilation', 'config list/create/update/delete', 'runner status', 'connection.fetch RPC']
+      exercised: [
+        'tool schema compilation',
+        'config list/create/update/delete',
+        'runner status',
+        'connection.fetch RPC',
+        'workspace main directory resolution (DSH 0.4 environment model)'
+      ]
     }, null, 2));
   } finally {
+    for (const extra of extraContexts) {
+      if (extra && extra.fiber) await extra.fiber.dispose();
+    }
     if (root && root.fiber) await root.fiber.dispose();
     // dsh-runner's unload handler starts an async state flush without returning
     // its Promise; let that isolated flush settle before deleting the temp home.
