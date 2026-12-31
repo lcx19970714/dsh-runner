@@ -1,6 +1,6 @@
 {
   "name": "dsh-runner",
-  "version": "0.29.0",
+  "version": "0.30.0",
   "private": false,
   "description": "DSH 插件 dsh-runner：左侧「运行」面板按项目启停服务（状态/端口/日志/重启/依赖），输入框下方保留运行快捷菜单，并提供 dsh_runner_config / dsh_runner_run AI 工具。",
   "type": "module",
@@ -13,7 +13,10 @@
   "files": [
     "index.js",
     "client.js",
+    "project-scope.js",
     "host-config.js",
+    "host-config-store.js",
+    "host-log-store.js",
     "host-runner.js",
     "host-ui-state.js",
     "cordis.patch.yml",
@@ -22,8 +25,11 @@
     "LICENSE"
   ],
   "scripts": {
-    "harness:check": "node --check index.js && node --check client.js && node --check host-config.js && node --check host-runner.js && node --check host-ui-state.js && node scripts/host-smoke.mjs && node scripts/runner-smoke.mjs && node scripts/smoke.mjs && node scripts/context-menu-smoke.mjs && node scripts/header-navigation-smoke.mjs",
-    "harness:compat": "node scripts/schema-smoke.cjs && node scripts/dsh-compat-smoke.cjs"
+    "build:client": "node scripts/build-client.mjs",
+    "check:client": "node scripts/build-client.mjs --check && node --test scripts/client.test.mjs && node scripts/smoke.mjs && node scripts/context-menu-smoke.mjs && node scripts/header-navigation-smoke.mjs",
+    "check:release": "npm run check:client && npm pack --dry-run",
+    "harness:check": "npm run check:client && node --check index.js && node --check host-config.js && node --check host-config-store.js && node --check host-log-store.js && node --check host-runner.js && node --check host-ui-state.js && node scripts/host-smoke.mjs && node --test scripts/lifecycle.test.mjs scripts/log-store.test.mjs && node scripts/runner-smoke.mjs",
+    "harness:compat": "node scripts/dsh-compat-smoke.cjs"
   },
   "keywords": [
     "dsh",
@@ -56,10 +62,16 @@
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-context-menu", "@deepseek-ai/dsh-client-ui-layout"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
     },
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "devDependencies": {
+    "@rollup/wasm-node": "4.52.5"
   }
 }

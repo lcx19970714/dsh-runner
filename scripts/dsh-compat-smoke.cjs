@@ -50,7 +50,7 @@ async function main() {
     const importInstalled = async (name) => import(pathToFileURL(fromInstall.resolve(name)).href);
     const { Context, Service } = await importInstalled('@deepseek-ai/cordis');
     const { SystemPrompt } = await importInstalled('@deepseek-ai/dsh-system-prompt');
-    const { ToolsService } = await importInstalled('@deepseek-ai/dsh-tools');
+    const { ToolsService, validateJsonSchemaValue } = await importInstalled('@deepseek-ai/dsh-tools');
     const connectionModule = await importInstalled('@deepseek-ai/dsh-client-connection');
     const nativeRegistryModule = await importInstalled('@deepseek-ai/dsh-tool-registry-native');
 
@@ -100,6 +100,15 @@ async function main() {
 
     const tools = rootContext.tools.getAll();
     assert.deepEqual(tools.map((tool) => tool.name).sort(), ['dsh_runner_config', 'dsh_runner_run']);
+    const schema = tools.find(tool => tool.name === 'dsh_runner_config').parameters;
+    assert.deepEqual(schema.properties.openAction.oneOf[1].required, ['type', 'urlTemplate']);
+    assert.deepEqual(schema.properties.openAction.oneOf[2].required, ['type', 'titleContains']);
+    for (const openAction of [null, { type: 'url', urlTemplate: 'http://localhost:{port}' }, { type: 'window', titleContains: 'App' }]) {
+      validateJsonSchemaValue(schema, { action: 'update', id: 'test', openAction });
+    }
+    const params = tools.find(tool => tool.name === 'dsh_runner_run').parameters.properties;
+    assert.equal(params.startedAt.type, 'string');
+    assert.equal('takeOver' in params, false);
     for (const tool of tools) {
       assert.ok(tool.parameters && tool.parameters.type === 'object', `${tool.name} parameters must compile to JSON Schema`);
       assert.ok(tool.output && tool.output.schema && typeof tool.output.schema === 'object', `${tool.name} JSON output schema must compile`);
@@ -127,8 +136,9 @@ async function main() {
     assert.equal(listedEmpty.exists, false, 'isolated profile starts without commands.json');
     assert.deepEqual(listedEmpty.commands, []);
 
+    const testValue = require('node:crypto').randomUUID();
     const created = await callTool('dsh_runner_config', {
-      action: 'create', scope: 'global', title: 'compat smoke', command: 'echo compat-smoke'
+      action: 'create', scope: 'global', title: 'compat smoke', command: 'echo compat-smoke', env: { API_TOKEN: testValue }
     });
     assert.equal(created.command.title, 'compat smoke');
     const commandId = created.command.id;
@@ -141,14 +151,31 @@ async function main() {
       action: 'update', id: commandId, title: 'compat smoke updated'
     });
     assert.equal(updated.command.title, 'compat smoke updated');
+    for (const result of [created, listedCreated, updated]) {
+      assert.equal(JSON.stringify(result).includes(testValue), false);
+      assert.deepEqual((result.command ?? result.commands[0]).envKeys, ['API_TOKEN']);
+    }
+    assert.equal('commands' in created || 'commands' in updated, false);
 
     const runStatus = await callTool('dsh_runner_run', {
       action: 'status', projectPath: tempHome
     });
     assert.deepEqual(runStatus.runners, []);
+    const logRequest = { action: 'log', commandId, projectPath: tempHome };
+    const emptyLog = await callTool('dsh_runner_run', logRequest);
+    assert.ok(emptyLog.reset && emptyLog.path.startsWith(tempHome));
+    await fs.mkdir(path.dirname(emptyLog.path), { recursive: true });
+    await fs.writeFile(emptyLog.path, 'one');
+    const firstLog = await callTool('dsh_runner_run', logRequest);
+    await fs.appendFile(emptyLog.path, '二');
+    const delta = await callTool('dsh_runner_run', { ...logRequest, cursor: firstLog.cursor });
+    assert.equal(delta.reset, false);
+    assert.equal(delta.text, '二');
+    const emptyBatch = await callTool('dsh_runner_run', { action: 'startAll', projectPath: tempHome });
+    assert.deepEqual(emptyBatch, { ok: true, queued: [], runners: [], failures: [], pending: [], timedOut: false });
 
     const deleted = await callTool('dsh_runner_config', { action: 'delete', id: commandId });
-    assert.equal(deleted.commands.length, 0);
+    assert.equal(deleted.deletedId, commandId);
     assert.deepEqual((await callTool('dsh_runner_config', { action: 'list' })).commands, []);
 
     const connection = rootContext.connection;
@@ -172,6 +199,14 @@ async function main() {
     assert.equal(envelope.rpcId, 'compat-rpc-1');
     assert.equal(envelope.result.ok, true);
     assert.deepEqual(envelope.result.value.config.commands, []);
+    assert.notEqual(runStatus.configRevision, envelope.result.value.revision, 'AI 删除需改变面板读取的配置版本');
+    const latest = await callTool('dsh_runner_run', {action:'status',projectPath: tempHome});
+    assert.equal(latest.configRevision, envelope.result.value.revision);
+    const stale = await connection.createSharedFetchHandler('/api').fetch(new Request('http://127.0.0.1/api/dsh-runner/project/startAll', {
+      method:'POST', headers:{'content-type':'application/json'},
+      body:JSON.stringify({type:'client-request',rpcId:'stale-plan',method:'dsh-runner/project/startAll',payload:{projectPath:tempHome,targetIds:[commandId]}})
+    }), connection.browserPeer);
+    assert.equal((await stale.json()).result.error.code, 'plan-changed');
 
     // DSH 0.4 workspace model: a Workspace has no `path`; its directory is the main
     // directory of its default environment, read through
@@ -208,27 +243,10 @@ async function main() {
       'a session owned by a workspace resolves to the workspace default environment main directory, not its cwd'
     );
     assert.equal(
-      host.sessionWorkspacePath({ agent: { session: { header: { id: 'compat-session-unindexed', cwd: cwdRoot + path.sep } }, ctx: workspaceContext } }, workspaceContext),
-      cwdRoot,
-      'an unindexed session matches a workspace by normalized main directory'
-    );
-    assert.equal(
       host.sessionWorkspacePath({ agent: { session: { header: { id: 'compat-session-unindexed', cwd: ownerCwd } }, ctx: workspaceContext } }, workspaceContext),
       ownerCwd,
       'without a workspace match the session cwd remains the fallback'
     );
-
-    // Legacy registry stand-ins (or pre-0.4 data) still expose workspace.path.
-    assert.equal(host.workspaceMainDirectory({}, { path: 'C:\\legacy-workspace' }), 'C:\\legacy-workspace');
-    assert.equal(
-      host.workspaceMainDirectory(
-        { environments: { mainDirectory() { throw new Error('environment unavailable'); } } },
-        { defaultEnvironmentId: 'env-broken', path: 'C:\\legacy-workspace' }
-      ),
-      'C:\\legacy-workspace',
-      'a broken environment store falls back to the legacy workspace path'
-    );
-    assert.equal(host.workspaceMainDirectory(null, { defaultEnvironmentId: 'env-missing' }), undefined);
 
     const brokenContext = new Context();
     extraContexts.push(brokenContext);
@@ -243,11 +261,7 @@ async function main() {
     }
     await brokenContext.plugin(BrokenWorkspaceRegistryStub);
     const brokenCwd = path.join(ownerRoot, 'broken-subdir');
-    assert.equal(
-      host.sessionWorkspacePath({ agent: { session: { header: { id: 'compat-session-broken', cwd: brokenCwd } }, ctx: brokenContext } }, brokenContext),
-      brokenCwd,
-      'an unreadable environment store falls back to the session cwd'
-    );
+    assert.throws(() => host.sessionWorkspacePath({ agent: { session: { header: { id: 'compat-session-broken', cwd: brokenCwd } }, ctx: brokenContext } }, brokenContext), /environment unavailable/);
 
     const createdFiles = await fs.readdir(tempHome);
     assert.ok(createdFiles.includes('.dsh'), 'all plugin data must remain under the isolated temporary home');

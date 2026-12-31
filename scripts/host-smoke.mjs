@@ -2,15 +2,16 @@
 //
 // 覆盖 SPEC 第 1 节与第 5 节 host-smoke：
 //   - 默认配置为空；
-//   - normalize 校验（env key、ports、readyPort∈ports、dependsOn 存在/环、未知字段忽略）；
+//   - 配置校验（env key、ports、readyPort∈ports、dependsOn 存在/环、拒绝未知字段）；
 //   - CRUD / reorder / ui；
-//   - 加载时非法命令丢弃并给出错误，保存时非法直接抛错；
+//   - 异常配置不可改写，串行提交不会丢失更新；
 //   - 路径归一化与原子写入后的文件内容。
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import { defaultUiState, loadUiState, normalizeUiState, saveUiState } from "../host-ui-state.js";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { ConfigStore } from "../host-config-store.js";
 import {
   CONFIG_VERSION,
   ConfigError,
@@ -18,19 +19,16 @@ import {
   createCommand,
   defaultConfig,
   deleteCommand,
-  findCommand,
-  loadConfig,
-  normalizeCommand,
-  normalizeConfig,
+  validateConfig,
   normalizePath,
   reorderCommands,
-  saveConfigFile,
   setUi,
   updateCommand
 } from "../host-config.js";
 
 const dir = await mkdtemp(path.join(os.tmpdir(), "dsh-runner-host-smoke-"));
 const file = path.join(dir, "commands.json");
+const store = new ConfigStore(file);
 
 function isConfigError(error) {
   return error instanceof ConfigError;
@@ -41,13 +39,12 @@ try {
   assert.equal(CONFIG_VERSION, 2);
   assert.deepEqual(defaultConfig(), { version: 2, ui: { visible: true }, commands: [] });
 
-  const missing = await loadConfig(file);
+  const missing = await store.read();
   assert.equal(missing.exists, false);
   assert.deepEqual(missing.config, defaultConfig());
-  assert.deepEqual(missing.errors, []);
 
-  // ── 2. normalizeCommand：合法命令的缺省值与 trim/归一化 ─────────────────
-  const base = normalizeCommand({
+  // ── 2. 合法命令的缺省值与 trim/归一化 ─────────────────
+  const base = createCommand(defaultConfig(), {
     title: " 调试后端 ",
     command: " python -m uvicorn main:app --port 8001 ",
     scope: "project",
@@ -55,8 +52,7 @@ try {
     cwd: "H:/proj/backend/",
     env: { APP_ENV: "dev" },
     ports: [8001, 8001]
-  });
-  assert.ok(base, "合法命令不应被丢弃");
+  }).command;
   assert.equal(base.title, "调试后端");
   assert.equal(base.command, "python -m uvicorn main:app --port 8001");
   assert.equal(base.projectRoot, "H:\\proj");
@@ -67,17 +63,16 @@ try {
   assert.deepEqual(base.env, { APP_ENV: "dev" });
   assert.deepEqual(base.dependsOn, []);
   assert.equal(base.enabled, true);
-  assert.match(base.id, /^cmd-[a-z0-9]+-[a-z0-9]+$/);
+  assert.match(base.id, /^cmd-[a-f0-9-]{36}$/);
 
-  // Optional open actions preserve legacy commands and reject executable/non-HTTP targets.
+  // Optional open actions reject executable/non-HTTP targets.
   assert.equal(base.openAction, null);
   const actionBase = { title: "open", command: "echo", scope: "global", cwd: "", ports: [8123] };
   for (const openAction of [null, { type: "url", urlTemplate: "http://localhost:{port}/app" }, { type: "window", titleContains: "My app ' 窗口" }]) {
-    const result = createCommand(defaultConfig(), { ...actionBase, openAction });
+    const actions = new ConfigStore(path.join(dir, `action-${openAction?.type ?? "empty"}.json`));
+    const result = await actions.change("create", { command: { ...actionBase, openAction } });
     assert.deepEqual(result.command.openAction, openAction);
-    const actionPath = path.join(dir, "action.json");
-    await saveConfigFile(actionPath, result.config);
-    assert.deepEqual((await loadConfig(actionPath)).config.commands[0].openAction, openAction);
+    assert.deepEqual((await actions.read()).config.commands[0].openAction, openAction);
     assert.equal(updateCommand(result.config, result.command.id, { openAction: null }).command.openAction, null);
   }
   const invalidActions = [
@@ -90,27 +85,14 @@ try {
     { type: "url", urlTemplate: "http://local\nhost" },
     { type: "window", titleContains: " " }, { type: "window", titleContains: "x\u007f" }
   ];
-  for (const openAction of invalidActions) assert.equal(normalizeCommand({ ...actionBase, openAction }), null);
-  assert.equal(normalizeCommand({ ...actionBase, ports: [], openAction: { type: "url", urlTemplate: "http://localhost:{port}" } }), null);
-  assert.equal(normalizeCommand({ ...actionBase, ports: [8123, 8124], openAction: { type: "url", urlTemplate: "http://localhost:{port}" } }), null);
-  assert.ok(normalizeCommand({ ...actionBase, ports: [8123, 8124], readyPort: 8124, openAction: { type: "url", urlTemplate: "http://localhost:{port}" } }));
-
-  // 未知/旧字段被忽略，不保留、不回写
-  const legacy = normalizeCommand({
-    title: "旧命令",
-    command: "echo hi",
-    scope: "global",
-    cwd: "",
-    terminalTitle: "legacy-title",
-    utf8CodePage: true,
-    longRunning: true
-  });
-  assert.ok(legacy);
-  for (const field of ["terminalTitle", "utf8CodePage", "longRunning"]) {
-    assert.equal(Object.hasOwn(legacy, field), false, "旧字段必须被丢弃：" + field);
+  for (const openAction of invalidActions) assert.throws(() => createCommand(defaultConfig(), { ...actionBase, openAction }), ConfigError);
+  const portAction = { type: "url", urlTemplate: "http://localhost:{port}" };
+  for (const ports of [[], [8123, 8124]]) {
+    assert.throws(() => createCommand(defaultConfig(), { ...actionBase, ports, openAction: portAction }), ConfigError);
   }
+  assert.ok(createCommand(defaultConfig(), { ...actionBase, ports: [8123, 8124], readyPort: 8124, openAction: portAction }));
 
-  // 非法命令 → null
+  // 非法命令必须拒绝整份配置
   const invalidCommands = [
     { command: "echo hi", scope: "global", cwd: "" }, // 缺 title
     { title: "x", command: "", scope: "global", cwd: "" }, // 空 command
@@ -128,50 +110,19 @@ try {
     { id: "self-dep", title: "x", command: "echo", scope: "global", cwd: "", dependsOn: ["self-dep"] } // 依赖自身
   ];
   for (const entry of invalidCommands) {
-    assert.equal(normalizeCommand(entry), null, "非法命令应返回 null：" + JSON.stringify(entry));
+    assert.throws(() => validateConfig({ ...defaultConfig(), commands: [{ id: "x", ...entry }] }), ConfigError);
   }
 
-  // dependsOn 存在性（传入 allCommands 时）
-  const commandA = normalizeCommand({ id: "a", title: "A", command: "echo a", scope: "global", cwd: "" });
-  assert.ok(commandA);
-  assert.equal(
-    normalizeCommand({ id: "b", title: "B", command: "echo b", scope: "global", cwd: "", dependsOn: ["missing"] }, [commandA]),
-    null,
-    "dependsOn 引用不存在的命令应非法"
-  );
-  const commandB = normalizeCommand({ id: "b", title: "B", command: "echo b", scope: "global", cwd: "", dependsOn: ["a", "a"] }, [commandA]);
-  assert.ok(commandB);
-  assert.deepEqual(commandB.dependsOn, ["a"], "dependsOn 去重");
-
-  // ── 3. normalizeConfig：丢弃非法命令、吞掉未知字段、检测依赖环 ──────────
-  const normalized = normalizeConfig({
-    version: 1,
-    ui: { visible: false },
-    commands: [
-      {
-        id: "a",
-        title: "A",
-        command: "echo a",
-        scope: "global",
-        cwd: "",
-        terminalTitle: "x",
-        utf8CodePage: true,
-        longRunning: true
-      },
-      { id: "bad", title: "", command: "x", scope: "global", cwd: "" },
-      { id: "b", title: "B", command: "echo b", scope: "global", cwd: "", ports: [3000, 3000] }
-    ]
-  });
-  assert.equal(normalized.version, 2);
-  assert.equal(normalized.ui.visible, false);
-  assert.deepEqual(normalized.commands.map((command) => command.id), ["a", "b"]);
-  assert.deepEqual(normalized.commands[1].ports, [3000]);
-  assert.equal(Object.hasOwn(normalized.commands[0], "terminalTitle"), false);
-  assert.equal(Object.hasOwn(normalized.commands[0], "utf8CodePage"), false);
-
-  assert.deepEqual(normalizeConfig(null), defaultConfig());
-  assert.deepEqual(normalizeConfig("bad"), defaultConfig());
-  assert.deepEqual(normalizeConfig({ commands: "bad" }).commands, []);
+  const globalDep = { id: "a", title: "A", command: "echo a", scope: "global" };
+  const projectDep = { ...base, id: "b", dependsOn: ["a", "a"] };
+  const graph = validateConfig({ ...defaultConfig(), commands: [projectDep, globalDep] });
+  assert.deepEqual(graph.commands[0].dependsOn, ["a"]);
+  assert.throws(() => updateCommand(graph, "a", { dependsOn: ["b"] }), /跨项目/);
+  assert.throws(() => createCommand(graph, { command: "other", dependsOn: ["b"] }, "H:/other"), /跨项目/);
+  assert.throws(() => updateCommand(graph, "A", { title: "not id" }), /找不到命令/);
+  for (const bad of [null, "bad", {}, {version: 1, commands: []}, {version: 2, commands: null}, {version: 2, commands: [actionBase]}]) {
+    assert.throws(() => validateConfig(bad), ConfigError);
+  }
 
   // 面板 UI 偏好（折叠状态）：默认值、路径规范化、原子读写、损坏文件重置
   const uiPath = path.join(dir, "ui-state.json");
@@ -192,19 +143,18 @@ try {
   assert.deepEqual(normalizeUiState({ collapsedProjects: "x", collapsedGlobal: "yes" }), defaultUiState());
   assert.deepEqual(normalizeUiState(null), defaultUiState());
 
-  // 依赖环：环内命令与依赖它们的命令级联丢弃，剩下的合法
-  const graph = normalizeConfig({
+  assert.throws(() => validateConfig({
+    version: 2,
     commands: [
       { id: "a", title: "A", command: "echo", scope: "global", cwd: "", dependsOn: ["b"] },
       { id: "b", title: "B", command: "echo", scope: "global", cwd: "", dependsOn: ["a"] },
       { id: "c", title: "C", command: "echo", scope: "global", cwd: "", dependsOn: ["a"] },
       { id: "d", title: "D", command: "echo", scope: "global", cwd: "" }
     ]
-  });
-  assert.deepEqual(graph.commands.map((command) => command.id), ["d"]);
+  }), /存在环/);
 
   // 端口契约：同一作用域（同一 projectRoot / 全局）端口不允许重复声明
-  const dupPortConfig = normalizeConfig({
+  const dupPortConfig = {
     version: 2,
     ui: { visible: true },
     commands: [
@@ -214,30 +164,16 @@ try {
       { id: "g1", title: "G1", command: "echo", scope: "global", cwd: "", ports: [9001] },
       { id: "g2", title: "G2", command: "echo", scope: "global", cwd: "", ports: [9001] }
     ]
-  });
-  assert.deepEqual(
-    dupPortConfig.commands.map((command) => command.id),
-    ["p1", "p3", "g1"],
-    "同一作用域的重复端口命令必须被丢弃，不同项目可复用端口"
-  );
+  };
+  assert.throws(() => validateConfig(dupPortConfig), /端口/);
+  const [p1, , p3, g1, g2] = dupPortConfig.commands;
+  assert.throws(() => validateConfig({ ...defaultConfig(), commands: [g1, g2] }), /端口/);
+  assert.equal(validateConfig({ ...defaultConfig(), commands: [p1, p3] }).commands.length, 2);
 
-  const dupPath = path.join(dir, "dup-ports.json");
-  await assert.rejects(
-    () => saveConfigFile(dupPath, {
-      version: 2,
-      ui: { visible: true },
-      commands: [
-        { id: "p1", title: "P1", command: "echo", scope: "project", projectRoot: "H:\\A", ports: [9000] },
-        { id: "p2", title: "P2", command: "echo", scope: "project", projectRoot: "H:\\A", ports: [9000] }
-      ]
-    }),
-    /端口/
-  );
-
-  // ── 4. loadConfig：非法命令丢弃并给出 errors；保留合法命令 ──────────────
+  // 读取失败时不能把部分有效的配置当成完整快照保存。
   const rawPath = path.join(dir, "raw.json");
   await writeFile(rawPath, JSON.stringify({
-    version: 1,
+    version: 2,
     ui: { visible: true },
     commands: [
       {
@@ -245,23 +181,20 @@ try {
         title: "OK",
         command: "echo ok",
         scope: "global",
-        cwd: "",
-        terminalTitle: "legacy",
-        utf8CodePage: true,
-        longRunning: true
+        cwd: ""
       },
       { id: "bad-env", title: "Bad", command: "echo", scope: "global", cwd: "", env: { "1x": "v" } }
     ]
   }), "utf8");
-  const loadedRaw = await loadConfig(rawPath);
-  assert.equal(loadedRaw.exists, true);
-  assert.deepEqual(loadedRaw.config.commands.map((command) => command.id), ["ok"]);
-  assert.equal(loadedRaw.errors.length, 1, "加载时应报告被丢弃的命令");
-  assert.equal(Object.hasOwn(loadedRaw.config.commands[0], "terminalTitle"), false);
+  const rawStore = new ConfigStore(rawPath);
+  const original = await readFile(rawPath, "utf8");
+  await assert.rejects(rawStore.read(), /env 键/);
+  await assert.rejects(rawStore.change("create", { command: actionBase }), /env 键/);
+  assert.equal(await readFile(rawPath, "utf8"), original);
 
   const corruptPath = path.join(dir, "corrupt.json");
   await writeFile(corruptPath, "{not json", "utf8");
-  await assert.rejects(() => loadConfig(corruptPath), /不是合法 JSON/);
+  await assert.rejects(new ConfigStore(corruptPath).read(), /不是合法 JSON/);
 
   // ── 5. createCommand：默认作用域/projectRoot/cwd/新字段 ─────────────────
   const created = createCommand(defaultConfig(), { title: "启动开发服务器", command: "pnpm dev" }, "H:\\Limob-windows");
@@ -272,7 +205,7 @@ try {
   const created2 = createCommand(created.config, {
     command: "python app.py",
     scope: "project",
-    projectRoot: "H:/proj2/",
+    projectRoot: "H:/limob-windows/",
     ports: [8123],
     readyPort: 8123,
     readyTimeoutMs: 5000,
@@ -280,8 +213,9 @@ try {
     dependsOn: [created.command.id]
   }, undefined);
   assert.equal(created2.command.scope, "project");
-  assert.equal(created2.command.projectRoot, "H:\\proj2");
-  assert.equal(created2.command.cwd, "H:\\proj2");
+  assert.equal(created2.command.projectRoot, "H:\\limob-windows");
+  assert.equal(created2.command.cwd, "H:\\limob-windows");
+  assert.throws(() => updateCommand(created2.config, created.command.id, { projectRoot: "H:/other" }), /跨项目/);
   assert.deepEqual(created2.command.ports, [8123]);
   assert.equal(created2.command.readyPort, 8123);
   assert.equal(created2.command.readyTimeoutMs, 5000);
@@ -337,19 +271,23 @@ try {
   assert.throws(() => setUi(three, { visible: "yes" }), isConfigError);
   assert.throws(() => setUi(three, {}), isConfigError);
 
-  const saved = await saveConfigFile(file, hidden);
+  await writeFile(file, JSON.stringify(three));
+  const { config: saved } = await store.change("ui", { visible: false });
   const raw = JSON.parse(await readFile(file, "utf8"));
   assert.equal(raw.version, 2);
   assert.equal(raw.ui.visible, false);
   assert.deepEqual(saved.commands.map((command) => command.id), ids);
-  const reloaded = await loadConfig(file);
+  const reloaded = await store.read();
   assert.equal(reloaded.exists, true);
-  assert.deepEqual(reloaded.errors, []);
   assert.deepEqual(reloaded.config, saved);
 
   // ── 9. 非法保存：整份配置非法直接抛错，不写盘 ──────────────────────────
   const validCommand = { id: "x", title: "X", command: "echo x", scope: "global", cwd: "" };
   const badConfigs = [
+    { ...defaultConfig(), extra: true },
+    { ...defaultConfig(), ui: { visible: true, extra: true } },
+    { ...defaultConfig(), commands: [{ ...validCommand, extra: true }] },
+    { ...defaultConfig(), commands: [{ ...validCommand, openAction: { type: "window", titleContains: "test", extra: true } }] },
     { version: 2, commands: [validCommand, { ...validCommand, id: "y", env: { "bad-key": "1" } }] },
     { version: 2, commands: [validCommand, { ...validCommand, id: "y", ports: [8001], readyPort: 8002 }] },
     { version: 2, commands: [validCommand, { ...validCommand, id: "y", dependsOn: ["nope"] }] },
@@ -366,10 +304,24 @@ try {
   ];
   for (const bad of badConfigs) {
     const target = path.join(dir, "bad-" + Math.random().toString(36).slice(2) + ".json");
-    await assert.rejects(() => saveConfigFile(target, bad), ConfigError, "非法配置保存必须抛错：" + JSON.stringify(bad).slice(0, 120));
+    const text = JSON.stringify(bad);
+    await writeFile(target, text);
+    await assert.rejects(new ConfigStore(target).change("ui", { visible: false }), ConfigError);
+    assert.equal(await readFile(target, "utf8"), text);
   }
 
-  // ── 10. 路径工具与 findCommand ─────────────────────────────────────────
+  // 同一队列中的读改写保留全部更新，失败不影响后续变更。
+  const writes = Array.from({ length: 100 }, (_, i) => store.change("create", { command: { command: `echo ${i}` } }));
+  const barrier = store.read();
+  await Promise.all(writes);
+  assert.equal((await barrier).config.commands.length, ids.length + writes.length);
+  const badWrite = store.change("delete", { id: "unknown" });
+  const first = store.change("update", { id: ids[0], patch: { title: "title" } });
+  const last = store.change("update", { id: ids[0], patch: { enabled: false } });
+  await assert.rejects(badWrite, ConfigError);
+  await first;
+  assert.equal((await last).command.title, "title");
+  assert.equal((await store.read()).config.commands[0].enabled, false);
   assert.equal(normalizePath("H:/Proj/Sub/"), "h:\\proj\\sub");
   assert.equal(normalizePath(""), "");
   assert.equal(cleanProjectPath("H:/Proj/Sub/"), "H:\\Proj\\Sub");
@@ -377,12 +329,9 @@ try {
   assert.equal(cleanProjectPath("H:/"), "H:\\");
   assert.equal(cleanProjectPath(""), "");
 
-  assert.equal(findCommand(three, ids[0]).id, ids[0]);
-  assert.equal(findCommand(three, three.commands[0].title.toUpperCase()).id, ids[0]);
-  assert.equal(findCommand(three, "不存在的命令"), undefined);
-
   console.log(JSON.stringify({
     ok: true,
+    concurrentCreates: writes.length,
     file,
     commandsSaved: saved.commands.length,
     invalidCommandCases: invalidCommands.length,

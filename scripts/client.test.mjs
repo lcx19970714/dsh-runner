@@ -1,0 +1,143 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRunnerStore } from '../src/client/runner-store.js';
+import { createPreferences } from '../src/client/preferences.js';
+import { createConfigStore } from '../src/client/config-store.js';
+import { panelModel } from '../src/client/panel-model.js';
+import { headerModel } from '../src/client/header-model.js';
+import { createRpc } from '../src/client/transport.js';
+import { batchTargets } from '../project-scope.js';
+import { headerActionsFor } from '../src/client/commands.js';
+
+const root = 'C:/app';
+const config = { commands: ['api', 'db', 'worker', 'ui'].map(id => ({id, title: id, projectRoot: root, scope: 'project', enabled:true, ports: []})) };
+const record = (commandId, status, projectPath = root) => ({ commandId, status, projectPath });
+
+test('主面板与标题栏按命令统计，历史记录和多端口占用不重复计数', () => {
+  const runners = [record('api', 'stopped'), record('db', 'failed'), record('worker', 'queued'), record('ui', 'stopped')];
+  const entry = { commandId: 'api', projectPath: root, kind: 'process', processes: [{pid: 1}], occupant: {managed: false} };
+  const entries = [entry, {...entry, kind: 'port', listening: true}];
+  const panel = panelModel(config, root, runners, entries);
+  assert.deepEqual(panel.totals, {running: 0, failed: 1, external: 1, transitioning: 1});
+  assert.deepEqual(panel.sections[0].counts, panel.totals);
+  const header = headerModel(config, root, runners, [entry]);
+  const [group] = header.headerGroups;
+  assert.deepEqual([group.active, group.failed, group.external, group.transitioning], [0, 1, 1, 1]);
+  assert.equal(header.items[0].hasRunner, false);
+});
+
+test('同根目录下的兄弟项目不共用操作目标或悬浮身份', () => {
+  const runners = [record('api','running',root+'/a'), record('api','starting',root+'/b')];
+  const show = path => headerModel(config, root + path, runners, []).headerGroups[0].items[0];
+  assert.equal(show('/b').status, 'starting');
+  assert.equal(show('/c').hasRunner, false);
+  assert.notEqual(show('/a').key, show('/b').key);
+});
+
+test('当前项目未配置命令时仍显示其他项目活跃实例，不重复展示外部占用', () => {
+  const running = record('api', 'running');
+  const entry = { commandId: 'api', projectPath: root, listening: true, port: 3000, occupant: {managed:false} };
+  const header = headerModel(config, 'C:/other', [running, record('db', 'stopped')], [entry]);
+  assert.equal(header.items.length, 4);
+  assert.equal(header.headerGroups[0].items.length, 4);
+  assert.equal(header.items[0].status, 'running');
+});
+
+test('单飞轮询、隐藏暂停、慢快照与项目操作合并、卸载清理', async () => {
+  const visibility = new EventTarget();
+  const timers = new Set();
+  const clock = {
+    setTimeout(fn) {
+      assert.equal(this, undefined, '不能用普通对象调用 Window.setTimeout');
+      timers.add(fn);
+      return fn;
+    },
+    clearTimeout(fn) {
+      assert.equal(this, undefined, '不能用普通对象调用 Window.clearTimeout');
+      timers.delete(fn);
+    }
+  };
+  const slow = Promise.withResolvers();
+  const calls = [];
+  const store = createRunnerStore(async endpoint => {
+    calls.push(endpoint);
+    if (endpoint === 'project/status') return slow.promise;
+    if (endpoint === 'project/diagnose') return {entries: []};
+    return {runners: [record('api','running')]};
+  }, visibility, clock, () => {});
+  const updates = [];
+  const first = store.subscribe(items => updates.push(items), () => {}, assert.fail);
+  const second = store.subscribe(() => {}, () => {}, assert.fail);
+  assert.deepEqual(calls, ['project/status', 'project/diagnose']);
+  await store.perform('start', {projectPath: root, commandId: 'api'});
+  slow.resolve({runners: [record('api','stopped'), record('db','running','C:/other')]});
+  await store.refreshStatus();
+  assert.deepEqual(updates.at(-1), [record('db','running','C:/other'), record('api','running')]);
+  assert.equal(timers.size, 2);
+  visibility.hidden = true;
+  visibility.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(timers.size, 0);
+  first(); second();
+  visibility.hidden = false;
+  visibility.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(calls.length, 3);
+});
+
+test('同项目操作依次发送，不同项目互不阻塞', async () => {
+  const slow = Promise.withResolvers(), calls = [];
+  const runner = createRunnerStore(async (endpoint, payload) => {
+    calls.push(endpoint);
+    if (endpoint === 'project/start') await slow.promise;
+    return {runners: []};
+  }, new EventTarget(), {}, assert.fail);
+  const a = runner.perform('start', {projectPath:root});
+  const b = runner.perform('stop', {projectPath:'c:\\APP\\'});
+  await runner.perform('restart', {projectPath:'C:/other'});
+  assert.deepEqual(calls, ['project/start','project/restart']);
+  slow.resolve(); await Promise.all([a,b]);
+  assert.equal(calls.at(-1), 'project/stop');
+});
+
+test('关联项目可见但不会被本组操作；停用实例可以停止，外部托管不批停', () => {
+  const child = root + '/child';
+  const childCommand = {...config.commands[0], id:'child', projectRoot:child};
+  const commands = [...config.commands, childCommand, {...childCommand,id:'off',enabled:false}, {...childCommand,id:'global',scope:'global'}];
+  const live = [record('off','running',child), {...record('child','running',child),external:true}];
+  const model = headerModel({commands}, child, live, []);
+  assert.equal(model.headerGroups[0].current,true);
+  assert.equal(model.headerGroups[0].relatedKeys.length,1);
+  assert.deepEqual(batchTargets(commands, child, [], 'startAll'), ['child']);
+  assert.deepEqual(batchTargets(commands, child, live, 'stopAll'), ['off']);
+  assert.deepEqual(headerActionsFor('stop-failed',true,false,false), {start:false,stop:true,restart:false});
+  assert.equal(headerModel(config, 'C:/other', [], []).allGroups[0].items.length,4);
+});
+
+test('配置读取合并、修改失败后队列继续、不同插件实例互不影响', async () => {
+  const rpc = async endpoint => {
+    if (endpoint === 'bad') throw Error('write failed');
+    return {config: endpoint};
+  };
+  const a = createConfigStore(rpc), b = createConfigStore(rpc);
+  const read = a.load();
+  assert.equal(a.load(), read);
+  await read;
+  await assert.rejects(a.mutate('bad', {}), /write failed/);
+  assert.equal(a.snapshot(), 'config/get');
+  await a.mutate('config/update', {});
+  assert.equal(a.snapshot(), 'config/update');
+  assert.equal(b.snapshot(), null);
+});
+
+test('迟到的偏好读取不能覆盖新选择', async () => {
+  const delayed = Promise.withResolvers();
+  const preferences = createPreferences(() => delayed.promise);
+  const load = preferences.refresh();
+  const current = preferences.save({lastSelected:{projectPath: root, commandId:'api'}});
+  delayed.resolve({uiState:{lastSelected:null}});
+  assert.equal(await load, current);
+});
+
+test('RPC 结构化错误保留错误码和详情', async () => {
+  const rpc = createRpc({rpc:{call: async () => ({ok:false,error:{code:'busy',message:'处理中',details:{id:'api'}}})}});
+  await assert.rejects(rpc('project/start'), {code:'busy',details:{id:'api'}});
+});

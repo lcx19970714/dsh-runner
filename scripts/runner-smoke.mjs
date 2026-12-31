@@ -20,12 +20,14 @@
 // 所有测试端口都用动态空闲端口（先 listen(0) 再关闭），不碰用户正在占用的端口。
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { ProjectRunnerService, RunnerError, attributeProjectProcesses, buildWindowFocusScript } from "../host-runner.js";
+import { LogStore, LogRequestError } from "../host-log-store.js";
 
 const SNAPSHOT_KEYS = [
   "commandId",
@@ -43,7 +45,6 @@ const SNAPSHOT_KEYS = [
   "pid",
   "startedAt",
   "logPath",
-  "logBytes",
   "adopted",
   "external",
   "pidCreatedAt",
@@ -207,7 +208,7 @@ await writeFile(listenScript, [
   'const net = require("node:net");',
   "const port = Number(process.env.SMOKE_PORT);",
   "const server = net.createServer((socket) => socket.end());",
-  'server.listen(port, "127.0.0.1");',
+  'server.listen(port, "127.0.0.1", () => process.send?.(server.address().port));',
   "server.on(\"error\", (error) => { console.error(\"listen-failed\", error.code, port); process.exit(1); });",
   "setInterval(() => {}, 1000);"
 ].join("\n"), "utf8");
@@ -242,7 +243,7 @@ function makeCommand(overrides = {}) {
 
 function createRunner() {
   return new ProjectRunnerService({
-    logDir,
+    logs: new LogStore(logDir),
     statePath,
     logger: {
       error(message, error) {
@@ -308,7 +309,7 @@ try {
   }, 20000, "短命令退出");
   assert.equal(shortFinished.status, "exited");
   assert.equal(shortFinished.exitCode, 0);
-  assert.ok(shortFinished.logBytes > 0, "日志应有内容");
+  assert.ok((await runner.logs.read(projectRoot, 'short')).bytes > 0, "日志应有内容");
   const shortLog = await readFile(shortFinished.logPath, "utf8");
   assert.match(shortLog, /hello-runner/);
   assert.match(shortLog, /\[dsh-runner\].*启动：短命令/);
@@ -382,7 +383,7 @@ try {
 
   // 确认后端口换了主人：expected pid 不一致时必须拒绝，避免误杀
   await assert.rejects(
-    () => runner.killPort(projectRoot, occupantPort, occupant.pid + 1),
+    () => runner.killPort(projectRoot, occupantPort, { ...occupiedEntry.occupant, pid: occupant.pid + 1 }),
     (error) => {
       assert.equal(error.code, "port-changed");
       assert.equal(error.details.pid, occupant.pid);
@@ -391,7 +392,10 @@ try {
     }
   );
 
-  const killedResult = await runner.killPort(projectRoot, occupantPort, occupant.pid);
+  await assert.rejects(() => runner.killPort(projectRoot, occupantPort), { code: 'bad-request' });
+  await assert.rejects(() => runner.killPort(projectRoot, occupantPort, { pid: occupant.pid, startedAt: '2000-01-01T00:00:00Z' }), { code: 'port-changed' });
+  assert.ok(pidAlive(occupant.pid));
+  const killedResult = await runner.killPort(projectRoot, occupantPort, occupiedEntry.occupant);
   assert.equal(killedResult.killed, true);
   assert.equal(killedResult.pid, occupant.pid);
   assert.equal(killedResult.occupant.pid, occupant.pid);
@@ -428,7 +432,7 @@ try {
   assert.equal(readyEntry.occupant.runnerCommandId, "ready");
 
   await assert.rejects(
-    () => runner.killPort(projectRoot, readyPort, readyEntry.occupant.pid),
+    () => runner.killPort(projectRoot, readyPort, readyEntry.occupant),
     (error) => {
       assert.equal(error.code, "managed-port");
       assert.equal(error.details.occupant.managed, true);
@@ -537,7 +541,8 @@ try {
   assert.equal(runner.list(projectRoot).some((entry) => entry.commandId === "cycle-a"), false, "被环拒绝的命令不应留下记录");
 
   // startAll：按拓扑序全部入队，立即返回
-  await runner.stopProject(projectRoot);
+  await runner.stop(projectRoot, 'dependent');
+  await runner.stop(projectRoot, 'dep');
   const allCommands = [
     makeCommand({ id: "all-a", title: "A", command: "Start-Sleep -Seconds 30" }),
     makeCommand({ id: "all-b", title: "B", command: "Start-Sleep -Seconds 30", dependsOn: ["all-a"] })
@@ -552,7 +557,7 @@ try {
   assert.ok(allSnapshot.every((entry) => entry.status === "queued" || entry.status === "starting"), "startAll 返回时应处于 queued/starting");
   await expectSettledStatus(runner, "all-a", "running", 40000);
   await expectSettledStatus(runner, "all-b", "running", 40000);
-  await runner.stopProject(projectRoot);
+  assert.deepEqual(await runner.stopProject(projectRoot, allCommands), { stopped: 2, failures: [] });
 
   // ── 6) env 注入与 cwd ──────────────────────────────────────────────────
   const envCommand = makeCommand({
@@ -611,26 +616,26 @@ try {
       : undefined;
   }, 30000, "大日志命令退出");
   assert.equal(bigFinished.exitCode, 0);
-  const bigTail = await runner.readLog("big", projectRoot, 1024);
+  const bigTail = await runner.logs.read(projectRoot, "big", { maxBytes: 1024 });
   assert.equal(bigTail.truncated, true, "日志超过 maxBytes 时 truncated=true");
   assert.ok(bigTail.bytes > 1024);
   assert.match(bigTail.text, /line-300/);
-  const bigFull = await runner.readLog("big", projectRoot);
+  const bigFull = await runner.logs.read(projectRoot, "big");
   assert.equal(bigFull.truncated, false);
 
-  await runner.clearLog("big", projectRoot);
-  const clearedLog = await runner.readLog("big", projectRoot);
+  await runner.logs.clear(projectRoot, "big");
+  const clearedLog = await runner.logs.read(projectRoot, "big");
   assert.equal(clearedLog.text, "", "清空后日志为空");
   assert.equal(clearedLog.bytes, 0);
 
-  const emptyLog = await runner.readLog("no-such-command", projectRoot);
+  const emptyLog = await runner.logs.read(projectRoot, "no-such-command");
   assert.equal(emptyLog.text, "");
   assert.equal(emptyLog.bytes, 0);
   assert.equal(emptyLog.truncated, false);
 
   await assert.rejects(
-    () => runner.readLog("big", projectRoot, 10),
-    (error) => error instanceof RunnerError && error.code === "bad-request",
+    () => runner.logs.read(projectRoot, "big", { maxBytes: 10 }),
+    LogRequestError,
     "maxBytes 越界应报 bad-request"
   );
 
@@ -640,21 +645,24 @@ try {
   assert.match(missingCwd.error.message, /工作目录不存在/);
 
   // ── 9) 外部实例：接管 / 解除接管 / 重启并接管 ────────────────────────────
-  const [adoptExternalPort, releasePort, takeOverPort] = await getFreePorts(3);
-
-  function spawnExternal(port) {
+  // 测试进程自己绑定动态端口，避免提前探测到的空闲端口在后续用例中被复用。
+  async function spawnExternal() {
     const child = spawn(process.execPath, [listenScript], {
       cwd: projectRoot,
-      env: Object.assign({}, process.env, { SMOKE_PORT: String(port) }),
+      env: { ...process.env, SMOKE_PORT: '0' },
       windowsHide: true,
-      stdio: "ignore"
+      stdio: ['ignore', 'ignore', 'inherit', 'ipc']
     });
     externals.push(child);
-    return child;
+    const signal = AbortSignal.timeout(15000);
+    const [port] = await Promise.race([
+      once(child, 'message', { signal }),
+      once(child, 'exit', { signal }).then(([code]) => { throw new Error(`测试服务提前退出：${code}`); })
+    ]);
+    return [child, port];
   }
 
-  const adoptExternal = spawnExternal(adoptExternalPort);
-  await waitFor(() => canConnect(adoptExternalPort), 15000, "接管用外部进程开始监听");
+  const [adoptExternal, adoptExternalPort] = await spawnExternal();
   const adoptExternalCommand = makeCommand({
     id: "adopt-external",
     title: "外部实例",
@@ -677,7 +685,9 @@ try {
 
   // 命令行里没有项目路径（spawn 出来的 node 只有脚本路径）也要能接管，但要带 warning：
   // uvicorn / cargo tauri 这类实例的命令行确实不带项目路径，用 related 硬拦会让功能失效。
-  const adoptedResult = await runner.adopt(adoptExternalCommand, projectRoot);
+  await assert.rejects(() => runner.adopt(adoptExternalCommand, projectRoot), { code: 'bad-request' });
+  await assert.rejects(() => runner.adopt(adoptExternalCommand, projectRoot, { pid: adoptExternal.pid, startedAt: '2000-01-01T00:00:00Z' }), { code: 'instance-changed' });
+  const adoptedResult = await runner.adopt(adoptExternalCommand, projectRoot, adoptEntry.occupant);
   assert.equal(typeof adoptedResult.warning, "string");
   assert.ok(adoptedResult.warning !== "", "命令行不含项目路径时应带 warning");
   assert.equal(adoptedResult.adopted, true);
@@ -687,7 +697,7 @@ try {
   assert.ok(adoptedResult.runner.pidCreatedAt !== "", "接管记录必须带 pidCreatedAt 做身份校验");
   assert.equal(pidAlive(adoptExternal.pid), true, "接管不能结束进程");
 
-  const adoptedAgain = await runner.adopt(adoptExternalCommand, projectRoot);
+  const adoptedAgain = await runner.adopt(adoptExternalCommand, projectRoot, adoptEntry.occupant);
   assert.equal(adoptedAgain.adopted, false);
   assert.equal(adoptedAgain.reason, "already-managed");
 
@@ -705,8 +715,7 @@ try {
   assert.match(adoptStoppedLog, /输出无法回放/, "日志必须说明外部实例的输出无法回放");
 
   // 解除接管：不结束进程，记录消失，重新变回「外部运行中」
-  const releaseExternal = spawnExternal(releasePort);
-  await waitFor(() => canConnect(releasePort), 15000, "解除接管用外部进程开始监听");
+  const [releaseExternal, releasePort] = await spawnExternal();
   const releaseExternalCommand = makeCommand({
     id: "release-external",
     title: "解除接管",
@@ -716,7 +725,14 @@ try {
     readyPort: releasePort,
     readyTimeoutMs: 20000
   });
-  await runner.adopt(releaseExternalCommand, projectRoot);
+  async function observeExternal(command, pid) {
+    return waitFor(async () => {
+      const entries = await runner.diagnose([command], projectRoot);
+      return entries.find(entry => entry.occupant?.pid === pid && entry.occupant.startedAt);
+    }, 15000, '诊断快照包含新进程身份');
+  }
+  const releaseEntry = await observeExternal(releaseExternalCommand, releaseExternal.pid);
+  await runner.adopt(releaseExternalCommand, projectRoot, releaseEntry.occupant);
   assert.equal(await runner.release(projectRoot, "release-external"), true);
   assert.equal(runner.list(projectRoot).some((entry) => entry.commandId === "release-external"), false, "解除接管后不再有记录");
   assert.equal(pidAlive(releaseExternal.pid), true, "解除接管不能结束进程");
@@ -724,8 +740,7 @@ try {
   assert.equal(diagnoseReleased.find((entry) => entry.port === releasePort).occupant.managed, false, "解除接管后该端口应重新算外部占用");
 
   // 重启并接管：结束外部实例 -> 等端口释放 -> 由插件托管启动
-  const takeOverExternal = spawnExternal(takeOverPort);
-  await waitFor(() => canConnect(takeOverPort), 15000, "重启并接管用外部进程开始监听");
+  const [takeOverExternal, takeOverPort] = await spawnExternal();
   const takeOverCommand = makeCommand({
     id: "takeover",
     title: "重启并接管",
@@ -735,7 +750,10 @@ try {
     readyPort: takeOverPort,
     readyTimeoutMs: 20000
   });
-  await runner.restart(takeOverCommand, projectRoot, { commands: [takeOverCommand], takeOverExternal: true });
+  const target = await observeExternal(takeOverCommand, takeOverExternal.pid);
+  await runner.adopt(takeOverCommand, projectRoot, target.occupant);
+  await runner.restart(takeOverCommand, projectRoot, { commands: [takeOverCommand] });
+  assert.ok(pidAlive(releaseExternal.pid), '已解除接管的其它进程不得被结束');
   const takeOverResult = await expectSettledStatus(runner, "takeover", "running", 40000);
   assert.equal(takeOverResult.external, false, "重启并接管后必须是插件自己启动的实例");
   assert.notEqual(takeOverResult.pid, takeOverExternal.pid, "重启并接管必须换成新进程");
@@ -747,7 +765,7 @@ try {
   await runner.stop(projectRoot, "takeover");
 
   await assert.rejects(
-    () => runner.adopt(makeCommand({ id: "nothing", title: "没有实例", ports: [] }), projectRoot),
+    () => runner.adopt(makeCommand({ id: "nothing", title: "没有实例", ports: [] }), projectRoot, adoptEntry.occupant),
     (error) => error instanceof RunnerError && error.code === "no-external-instance",
     "没有外部实例时应报 no-external-instance"
   );
@@ -884,16 +902,13 @@ try {
     }
   }
   if (runner !== undefined) {
-    try {
-      await runner.stopProject(projectRoot);
-    } catch (error) {
-      // 清理阶段的停止失败不影响已完成的断言，打印出来便于排查。
-      console.error("[cleanup] stopProject(project) 失败：" + String(error));
-    }
-    try {
-      await runner.stopProject(depProjectRoot);
-    } catch (error) {
-      console.error("[cleanup] stopProject(depProject) 失败：" + String(error));
+    for (const record of runner.list()) {
+      try {
+        await runner.stop(record.projectPath, record.commandId);
+      } catch (error) {
+        console.error('[cleanup] 停止测试实例失败：' + record.commandId, error);
+        process.exitCode = 1;
+      }
     }
     await runner.shutdown();
   }

@@ -27,8 +27,8 @@ jobs:
           node --check index.js
           node --check client.js
 
-      - name: Offline smoke test
-        run: node scripts/smoke.mjs
+      - run: npm ci --legacy-peer-deps --ignore-scripts
+      - run: npm run check:client
 
       - name: Create GitHub Release
         env:

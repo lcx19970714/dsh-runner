@@ -66,20 +66,21 @@ async function harness({ status = "stopped", failDelete = false, failStatus = fa
       : endpoint.startsWith("ui/") ? { uiState: copy(uiState) }
       : endpoint === "project/status" ? { runners: copy(runners) }
       : endpoint === "project/diagnose" ? { entries: [] }
-      : endpoint === "project/log" ? { text: "cached test log", bytes: 15 }
+      : endpoint === "project/log" ? { text: "cached test log", bytes: 15, reset: true, cursor: "cached", path: "test.log", truncated: false }
       : {};
     return { ok: true, value };
   } } };
   const styles = [];
   const sandbox = { window: { __ModuleLoader__: { load(value) { registration = value; } } }, console,
-    document: {
+    TextEncoder, TextDecoder, document: {
+      hidden: false, addEventListener() {}, removeEventListener() {},
       head: { appendChild(style) { style.parentNode = this; styles.push(style); }, removeChild(style) { styles.splice(styles.indexOf(style), 1); style.parentNode = null; } },
       createElement(tag) { assert.equal(tag, "style"); return { id: "", textContent: "", parentNode: null }; }
     },
     // Timers deliberately never fire: execute initial effects only, not polling loops.
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {} };
   vm.runInNewContext(source, sandbox, { filename: "client.js" });
-  const exports = registration.factory((name) => { if (name === "react") return react; throw new Error("unsupported module " + name); });
+  const exports = registration.factory((name) => { if (name === "react") return react; if (name === 'react-dom') return {createPortal: node => node}; throw new Error("unsupported module " + name); });
   assert.ok(exports.inject.includes("contextMenus"), "client must inject DSH contextMenus");
   exports.apply({
     effect(callback) { const dispose = callback(); if (typeof dispose === "function") disposers.push(dispose); return () => {}; },

@@ -23,5 +23,5 @@ jobs:
           node --check index.js
           node --check client.js
 
-      - name: Offline smoke test (fake loader/react/ctx + mocked GitHub API)
-        run: node scripts/smoke.mjs
+      - run: npm ci --legacy-peer-deps --ignore-scripts
+      - run: npm run check:client

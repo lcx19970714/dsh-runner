@@ -2,9 +2,7 @@
 //
 // 第一性原理（本文件遵守的不变量）：
 //   1. 进程归属项目，不归属会话：key = 规范化项目路径 + 命令 id，与 Session 无关。
-//   2. Host 是进程状态的唯一事实来源。状态机只前进：
-//        starting -> running -> stopping -> stopped | exited | failed
-//      stop() 在返回前必须让状态离开 running 并落盘，UI 不需要靠猜/等 exit 事件。
+//   2. Host 是进程状态的唯一事实来源。未确认退出时保留活动记录并允许重试。
 //   3. 子进程的 stdout/stderr 直接写日志文件（继承 fd），不经过 Host 转发：
 //      Host 退出/重载不会破坏日志，也没有管道背压。
 //   4. 进程生命周期 = Host lifetime，但状态跨 Host 重启：启动时读 state 文件对账，
@@ -14,14 +12,14 @@
 //      停止只通过 stop / stopProject 显式触发。
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { statSync } from "node:fs";
-import { access, appendFile, mkdir, open as openFile, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { LogStore } from "./host-log-store.js";
+import { normalizeProjectPath, samePath, commandMatchesProject, batchTargets, isActiveStatus } from "./project-scope.js";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
 const STATE_VERSION = 3;
-const ACTIVE_STATUSES = new Set(["queued", "starting", "running", "stopping"]);
 const DEFAULT_READY_TIMEOUT_MS = 120000;
 const READY_POLL_MS = 150;
 const STOP_GRACEFUL_WAIT_MS = 2000;
@@ -38,9 +36,6 @@ const PROBE_TABLE_TTL_MS = 1000;
 const PROBE_TABLE_CACHE_MAX = 8;
 const MARKER_PREFIX = "dsh-runner-";
 const MAX_PORT = 65535;
-const LOG_DEFAULT_MAX_BYTES = 65536;
-const LOG_MIN_MAX_BYTES = 1024;
-const LOG_MAX_MAX_BYTES = 1048576;
 
 /** 运行器结构化错误：code/details 直接被 RPC 层透传给 Client。 */
 export class RunnerError extends Error {
@@ -112,42 +107,8 @@ function resolvePowerShell() {
   return shellPathPromise;
 }
 
-function safeFilePart(value) {
-  return String(value === undefined || value === null ? "" : value).replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80) || "value";
-}
-
 function escapePowerShell(value) {
   return String(value).replace(/'/g, "''");
-}
-
-/** 项目路径的规范形态：去空白、统一反斜杠、去尾部斜杠、小写（只用于比较/哈希）。 */
-export function normalizeProjectPath(value) {
-  return String(value === undefined || value === null ? "" : value)
-    .trim()
-    .replace(/\//g, "\\")
-    .replace(/\\+$/g, "")
-    .toLowerCase();
-}
-
-export function samePath(left, right) {
-  const a = normalizeProjectPath(left);
-  const b = normalizeProjectPath(right);
-  return a !== "" && a === b;
-}
-
-/** 命令的 projectRoot 是否覆盖给定项目路径（global 命令永远匹配）。 */
-export function commandMatchesProject(command, projectPath) {
-  if (command === null || command === undefined || typeof command !== "object") return false;
-  if (command.scope === "global") return true;
-  if (command.scope !== "project") return false;
-  const root = normalizeProjectPath(command.projectRoot);
-  const current = normalizeProjectPath(projectPath);
-  if (root === "" || current === "") return false;
-  return current === root || current.indexOf(root + "\\") === 0;
-}
-
-function projectHash(projectPath) {
-  return createHash("sha1").update(normalizeProjectPath(projectPath)).digest("hex").slice(0, 12);
 }
 
 function sleep(ms) {
@@ -157,7 +118,7 @@ function sleep(ms) {
 }
 
 function isActive(record) {
-  return record !== undefined && record !== null && ACTIVE_STATUSES.has(record.status);
+  return isActiveStatus(record?.status);
 }
 
 /**
@@ -189,14 +150,6 @@ function buildCommandText(command, cwd, marker) {
   }
   parts.push(String(command.command));
   return parts.join("; ");
-}
-
-/** 日志追加失败不影响进程状态（日志只是可观测性），因此显式忽略，原因见本注释。 */
-function appendLogLine(logPath, line) {
-  if (typeof logPath !== "string" || logPath === "") return Promise.resolve();
-  return appendFile(logPath, line, "utf8").catch(() => {
-    // 忽略：日志文件被外部删除/占用时不应改变进程状态机。
-  });
 }
 
 /** TCP 探测：只用于「声明端口可连接」确认；监听归属由进程树校验负责。 */
@@ -643,27 +596,19 @@ function describeOccupant(pid, snapshot) {
   return occupant;
 }
 
-/**
- * 外部接管的身份校验：pid 存在 + 创建时间一致（±2s）。
- * 外部进程不是本插件启动的，命令行里没有 marker，只能用「pid + 创建时间」代替，
- * 这样 pid 被系统复用时不会误杀别的进程。
- */
+// PID 由进程表键匹配；创建时间须与同一系统探针的原始值完全一致。
 function isSameProcess(expected, info) {
-  if (info === undefined || info === null) return false;
-  const wanted = expected !== null && expected !== undefined && typeof expected.pidCreatedAt === "string" ? expected.pidCreatedAt : "";
-  const actual = typeof info.createdAt === "string" ? info.createdAt : "";
-  if (wanted === "" || actual === "") return true;
-  const left = Date.parse(wanted);
-  const right = Date.parse(actual);
-  if (!Number.isFinite(left) || !Number.isFinite(right)) return true;
-  return Math.abs(left - right) <= 2000;
+  return typeof expected.pidCreatedAt === "string" && Number.isFinite(Date.parse(expected.pidCreatedAt))
+    && expected.pidCreatedAt === info?.createdAt;
 }
 
-/**
- * state 条目是否可用：
- * - 插件自己启动的实例必须带 marker + logPath（命令行标记用于跳过 pid 复用）；
- * - 外部接管的实例没有 marker，靠 pid + pidCreatedAt 校验，logPath 只用于展示历史日志。
- */
+function requireIdentity({ pid, startedAt }) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt))) {
+    throw new RunnerError("bad-request", "请重新诊断并明确指定进程 PID 和创建时间 startedAt", {});
+  }
+}
+
+/** 日志路径由项目和命令 ID 推导，不从状态文件读取。 */
 function isStateEntry(entry) {
   const usable = entry !== null && typeof entry === "object"
     && typeof entry.pid === "number" && Number.isFinite(entry.pid) && entry.pid > 0
@@ -671,65 +616,39 @@ function isStateEntry(entry) {
     && typeof entry.commandId === "string" && entry.commandId !== "";
   if (!usable) return false;
   if (entry.external === true) return true;
-  return typeof entry.marker === "string" && entry.marker !== ""
-    && typeof entry.logPath === "string" && entry.logPath !== "";
+  return typeof entry.marker === "string" && entry.marker !== "";
 }
 
-/**
- * 静态依赖环检测：沿 dependsOn 走一遍配置图。
- * 必须在建记录之前做——否则两个后台 flow 会互相等对方的 flow 落定，谁也不会先结束（死等）。
- * 返回环上的 id 数组（含首尾重复）或 null。
- */
-function findDependencyCycle(rootId, commands) {
-  const byId = new Map();
-  for (const item of Array.isArray(commands) ? commands : []) {
-    if (item !== null && typeof item === "object" && typeof item.id === "string") byId.set(item.id, item);
-  }
-  const state = new Map();
-  const stack = [];
-  const walk = (id) => {
-    if (state.get(id) === "done") return null;
-    if (state.get(id) === "visiting") {
-      const at = stack.indexOf(id);
-      return stack.slice(at < 0 ? 0 : at).concat([id]);
+// 入队前校验整张可达图。启动可引用全局依赖，但批量操作只把选中的 ID 作为直接目标。
+function dependencyOrder(commands, ids, action) {
+  const byId = new Map(commands.map(command => [command.id, command]));
+  const selected = new Set(ids);
+  const visiting = new Set();
+  const done = new Set();
+  const order = [];
+  function visit(id) {
+    if (done.has(id)) return;
+    if (visiting.has(id)) {
+      throw new RunnerError('dependency-failed', `dependsOn 存在环：${[...visiting, id].join(' -> ')}`, { commandId: id });
     }
     const command = byId.get(id);
-    if (command === undefined) return null;
-    state.set(id, "visiting");
-    stack.push(id);
-    for (const dependencyId of Array.isArray(command.dependsOn) ? command.dependsOn : []) {
-      const cycle = walk(dependencyId);
-      if (cycle !== null) return cycle;
+    if (!command || (action === 'start' && !command.enabled)) {
+      throw new RunnerError('dependency-failed', `依赖「${command?.title ?? id}」不存在或已停用`, { commandId: id });
     }
-    stack.pop();
-    state.set(id, "done");
-    return null;
-  };
-  return walk(rootId);
-}
-
-/** 按 dependsOn 做拓扑排序（只排 selected 内部的依赖，selected 之外的由 start 递归处理）。 */
-function orderCommandsByDependencies(selected, allCommands) {
-  const selectedIds = new Set(selected.map((command) => command.id));
-  const byId = new Map();
-  for (const command of allCommands) {
-    if (command !== null && typeof command === "object" && typeof command.id === "string") byId.set(command.id, command);
+    visiting.add(id);
+    for (const depId of command.dependsOn) {
+      if (action === 'stop' && !selected.has(depId)) continue;
+      const dep = byId.get(depId);
+      if (dep?.scope === 'project' && (command.scope !== 'project' || !samePath(dep.projectRoot, command.projectRoot))) {
+        throw new RunnerError('project-mismatch', `依赖「${dep.title}」不属于当前项目`, { commandId: depId });
+      }
+      visit(depId);
+    }
+    visiting.delete(id);
+    done.add(id);
+    if (selected.has(id)) order.push(command);
   }
-  const visited = new Set();
-  const order = [];
-  const visit = (command, stack) => {
-    if (visited.has(command.id) || stack.has(command.id)) return;
-    stack.add(command.id);
-    for (const dependencyId of Array.isArray(command.dependsOn) ? command.dependsOn : []) {
-      if (!selectedIds.has(dependencyId)) continue;
-      const dependency = byId.get(dependencyId);
-      if (dependency !== undefined) visit(dependency, stack);
-    }
-    stack.delete(command.id);
-    visited.add(command.id);
-    order.push(command);
-  };
-  for (const command of selected) visit(command, new Set());
+  for (const id of ids) visit(id);
   return order;
 }
 
@@ -817,11 +736,13 @@ async function activateManagedWindow(target) {
 /** 一个项目路径下，一个命令最多一个进程；状态跨 Host 重启保留。 */
 export class ProjectRunnerService {
   constructor(options = {}) {
-    this.logDir = options.logDir || path.join(os.homedir(), ".dsh", "dsh-runner", "logs");
-    this.statePath = options.statePath || path.join(path.dirname(this.logDir), "runner-state.json");
+    const home = path.join(os.homedir(), ".dsh", "dsh-runner");
+    this.logs = options.logs ?? new LogStore(path.join(home, "logs"));
+    this.statePath = options.statePath ?? path.join(home, "runner-state.json");
     this.logger = options.logger;
     this.records = new Map();
     this.persistQueue = Promise.resolve();
+    this.closed = false;
     this.initPromise = null;
     this.lastRefreshAt = 0;
     // 系统探测采样器：异步 + 单飞 + TTL，所有进程/端口查询的唯一入口。
@@ -854,21 +775,20 @@ export class ProjectRunnerService {
       this.reportError("无法校验上次的后台进程，跳过接管", error);
       return;
     }
-    const dead = [];
     for (const entry of candidates) {
+      const logPath = this.logs.pathFor(entry.projectPath, entry.commandId);
       const processInfo = table.get(entry.pid);
       const alive = entry.external === true
         ? isSameProcess(entry, processInfo)
         : (processInfo !== undefined
           && (process.platform !== "win32" || processInfo.commandLine.indexOf(entry.marker) !== -1));
       if (!alive) {
-        dead.push(entry);
         if (processInfo === undefined) {
-          await appendLogLine(entry.logPath, "\r\n[dsh-runner] 上次记录的后台进程已结束（Host 重启时发现）\r\n");
+          await this.noteLog(logPath, "\r\n[dsh-runner] 上次记录的后台进程已结束（Host 重启时发现）\r\n");
         }
         continue;
       }
-      const key = typeof entry.key === "string" && entry.key !== "" ? entry.key.replaceAll("\u0000", "::") : this.key(entry.projectPath, entry.commandId);
+      const key = this.key(entry.projectPath, entry.commandId);
       if (this.records.has(key)) continue;
       const readyPort = Number.isInteger(entry.readyPort) ? entry.readyPort : null;
       const ready = readyPort === null ? null : await canConnectAny(readyPort);
@@ -882,7 +802,7 @@ export class ProjectRunnerService {
         ports: Array.isArray(entry.ports) ? entry.ports.filter((port) => Number.isInteger(port)) : [],
         readyPort: readyPort,
         readyTimeoutMs: Number.isInteger(entry.readyTimeoutMs) ? entry.readyTimeoutMs : DEFAULT_READY_TIMEOUT_MS,
-        logPath: entry.logPath,
+        logPath,
         marker: typeof entry.marker === "string" ? entry.marker : "",
         pid: entry.pid,
         pidCreatedAt: typeof entry.pidCreatedAt === "string" ? entry.pidCreatedAt : "",
@@ -896,38 +816,14 @@ export class ProjectRunnerService {
         adoptedAt: typeof entry.adoptedAt === "number" ? entry.adoptedAt : undefined,
         external: entry.external === true,
         child: null,
-        treePids: Array.isArray(entry.treePids) ? entry.treePids.filter((pid) => Number.isInteger(pid)) : [],
+        treePids: [],
         finished: false,
         error: null,
         flow: null
       });
     }
 
-    // 根进程已死、但上次记录的进程树仍有存活子进程（Host 崩溃/被杀时常见）：
-    // 按 pid + 创建时间校验后清理，避免它们继续占端口、被误判成外部实例。
-    const withTree = dead.filter((entry) => Array.isArray(entry.treePids) && entry.treePids.length > 0);
-    if (withTree.length > 0) {
-      let snapshot;
-      try {
-        // 这里会按 pid + 创建时间杀残留进程：必须新采样，不能吃缓存（会误杀复用后的 pid）。
-        snapshot = await this.probe.snapshotFresh();
-      } catch (error) {
-        this.reportError("无法读取进程表，跳过上次残留清理", error);
-      }
-      if (snapshot !== undefined) {
-        for (const entry of withTree) {
-          const startedAt = typeof entry.startedAt === "number" ? entry.startedAt : 0;
-          for (const pid of entry.treePids) {
-            if (!Number.isInteger(pid) || pid === process.pid) continue;
-            const info = snapshot.get(pid);
-            if (info === undefined) continue;
-            const created = typeof info.createdAt === "string" ? Date.parse(info.createdAt) : Number.NaN;
-            if (Number.isFinite(created) && startedAt > 0 && created + 2000 < startedAt) continue;
-            await this.killProcess(pid, true);
-          }
-        }
-      }
-    }
+    // 历史 PID 不证明当前进程归属；恢复只认领仍能验证的实例。
     await this.persist();
   }
 
@@ -965,20 +861,14 @@ export class ProjectRunnerService {
       this.reportError("无法刷新进程与端口状态", error);
       return;
     }
-    let treeChanged = false;
     for (const record of active) {
       const actual = treeListeningPorts(record.pid, tree, listeners).ports.sort((left, right) => left - right);
       record.actualPorts = actual;
-      const treePids = [...collectTreePids(record.pid, tree)].sort((left, right) => left - right);
-      if (JSON.stringify(Array.isArray(record.treePids) ? record.treePids : []) !== JSON.stringify(treePids)) {
-        record.treePids = treePids;
-        treeChanged = true;
-      }
+      record.treePids = [...collectTreePids(record.pid, tree)].sort((left, right) => left - right);
     }
-    if (treeChanged) await this.persist();
 
     // 接管进程的存活校验（pid + 命令行标记）。
-    const adopted = active.filter((record) => record.adopted === true && record.status === "running");
+    const adopted = active.filter(record => record.adopted && ['running', 'stop-failed'].includes(record.status));
     if (adopted.length === 0) return;
     let table;
     try {
@@ -1026,20 +916,21 @@ export class ProjectRunnerService {
     }
     await this.init();
     const workspace = projectPath.trim();
-    const commands = Array.isArray(options.commands) ? options.commands : [];
-    // 依赖环必须在建记录前拒绝：两个 flow 互相等对方落定就是永久死等。
-    const cycle = findDependencyCycle(command.id, commands);
-    if (cycle !== null) {
-      throw new RunnerError("dependency-failed", "dependsOn 存在环：" + cycle.join(" -> "), { commandId: command.id });
-    }
+    const commands = options.commands ?? [command];
+    dependencyOrder(commands, [command.id], 'start');
+    return this.enqueue(command, workspace, commands);
+  }
+
+  enqueue(command, workspace, commands) {
     const key = this.key(workspace, command.id);
     const existing = this.records.get(key);
     if (isActive(existing)) return this.snapshot(existing);
 
     const record = this.createQueuedRecord(command, workspace);
     this.records.set(key, record);
-    await this.persist();
-    this.driveStart(record, command, commands);
+    // 同一轮事件循环发布记录和启动承诺，依赖方共享本次结果。
+    record.flow = this.driveStart(record, command, commands);
+    record.flow.catch(error => this.reportError("记录启动失败时出错", error));
     return this.snapshot(record);
   }
 
@@ -1057,7 +948,7 @@ export class ProjectRunnerService {
       ports: ports,
       readyPort: Number.isInteger(command.readyPort) ? command.readyPort : null,
       readyTimeoutMs: Number.isInteger(command.readyTimeoutMs) ? command.readyTimeoutMs : DEFAULT_READY_TIMEOUT_MS,
-      logPath: this.logPathFor(workspace, command.id),
+      logPath: this.logs.pathFor(workspace, command.id),
       marker: createMarker(key),
       pid: null,
       startedAt: Date.now(),
@@ -1082,22 +973,15 @@ export class ProjectRunnerService {
    * 后台启动流程（不阻塞任何请求）：依赖 -> 端口预检 -> spawn -> 就绪契约。
    * 失败一律落到 record.error，不向调用方抛（调用方早就返回了）。
    */
-  driveStart(record, command, commands) {
-    if (record.flow !== null && record.flow !== undefined) return record.flow;
-    const flow = (async () => {
-      try {
-        await this.runStartFlow(record, command, commands);
-      } catch (error) {
-        // 启动流程的任何失败都落成记录状态，绝不外抛。
-        await this.failRecord(record, error);
-      }
-    })()
-      // 兜底：连「落账」本身都失败时（磁盘/日志异常）也不能变成未捕获拒绝——
-      // 未处理的 Promise 拒绝在 Node 22 默认是致命错误，会带走整个 Host。
-      .catch((error) => { this.reportError("启动流程异常（已落盘为失败状态）", error); })
-      .finally(() => { record.flow = null; });
-    record.flow = flow;
-    return flow;
+  async driveStart(record, command, commands) {
+    try {
+      await this.persist();
+      if (this.canSpawn(record)) await this.runStartFlow(record, command, commands);
+    } catch (error) {
+      await this.failRecord(record, error);
+    } finally {
+      record.flow = null;
+    }
   }
 
   async runStartFlow(record, command, commands) {
@@ -1108,60 +992,25 @@ export class ProjectRunnerService {
   }
 
   async ensureDependencies(record, command, commands) {
-    for (const dependencyId of Array.isArray(command.dependsOn) ? command.dependsOn : []) {
-      const dependency = commands.find((item) => item !== null && typeof item === "object" && item.id === dependencyId);
-      if (dependency === undefined) {
-        throw new RunnerError("dependency-failed", "依赖「" + dependencyId + "」不存在或不在当前配置里", { commandId: dependencyId });
-      }
-      if (dependency.enabled === false) {
-        throw new RunnerError("dependency-failed", "依赖「" + dependency.title + "」已停用", { commandId: dependencyId });
-      }
-      await this.ensureDependencyReady(dependency, record.projectPath, commands, new Set([command.id]));
-      if (!isActive(record)) return;
+    for (const dependencyId of command.dependsOn) {
+      const dependency = commands.find(item => item.id === dependencyId);
+      await this.ensureDependencyReady(dependency, record.projectPath, commands);
+      if (!this.canSpawn(record)) return;
     }
   }
 
   /** 依赖必须先 running；没有就入队，并等它的 flow 落定（同一命令全局面只有一个 flow）。 */
-  async ensureDependencyReady(dependency, projectPath, commands, chain) {
-    if (chain.has(dependency.id)) {
-      throw new RunnerError(
-        "dependency-failed",
-        "dependsOn 存在环：" + Array.from(chain).concat([dependency.id]).join(" -> "),
-        { commandId: dependency.id }
-      );
-    }
-    chain.add(dependency.id);
-    try {
-      const key = this.key(projectPath, dependency.id);
-      let record = this.records.get(key);
-      if (record !== undefined && isActive(record) && record.status === "stopping") {
-        await this.waitExit(record, STOP_TIMEOUT_MS + 1000);
-        record = this.records.get(key);
-      }
-      if (record === undefined || !isActive(record)) {
-        await this.start(dependency, projectPath, { commands: commands });
-        record = this.records.get(key);
-      }
-      if (record === undefined) {
-        throw new RunnerError("dependency-failed", "依赖「" + dependency.title + "」没有建立运行记录", { commandId: dependency.id });
-      }
-      const flow = record.flow;
-      if (flow !== null && flow !== undefined) {
-        // 上界 = 依赖自己的就绪预算 + 余量：对端 flow 卡死时这里必须能失败退出。
-        const budget = (Number.isInteger(record.readyTimeoutMs) ? record.readyTimeoutMs : DEFAULT_READY_TIMEOUT_MS) + 5000;
-        await Promise.race([flow, sleep(budget)]);
-      }
-      if (record.status !== "running") {
-        const failure = record.error !== null && record.error !== undefined ? record.error : null;
-        throw new RunnerError(
-          "dependency-failed",
-          "依赖「" + dependency.title + "」未就绪（状态 " + record.status + "）"
-            + (failure !== null && typeof failure.message === "string" ? "：" + failure.message : ""),
-          { commandId: dependency.id, status: record.status }
-        );
-      }
-    } finally {
-      chain.delete(dependency.id);
+  async ensureDependencyReady(dependency, projectPath, commands) {
+    const key = this.key(projectPath, dependency.id);
+    const previous = this.records.get(key);
+    if (previous?.status === 'stopping') await previous.stopFlow;
+    this.enqueue(dependency, projectPath, commands);
+    const record = this.records.get(key);
+    // 每一级只对自己的就绪检测计时，不重复计算上游启动耗时。
+    await record?.flow;
+    if (record?.status !== "running" || record.error || this.records.get(key) !== record) {
+      throw new RunnerError("dependency-failed", "依赖「" + dependency.title + "」未就绪"
+        + (record?.error ? "：" + record.error.message : ""), { commandId: dependency.id, status: record?.status ?? "removed" });
     }
   }
 
@@ -1188,11 +1037,10 @@ export class ProjectRunnerService {
     await this.assertPortsFree(command);
     if (!this.canSpawn(record)) return false;
 
-    await mkdir(path.dirname(record.logPath), { recursive: true });
-    const logHandle = await openFile(record.logPath, "a");
+    const logHandle = await this.logs.openForStart(record.logPath,
+      "\r\n[dsh-runner] " + new Date().toLocaleString() + " 启动：" + record.title + "（" + record.projectPath + "）\r\n");
     let child;
     try {
-      await logHandle.write("\r\n[dsh-runner] " + new Date().toLocaleString() + " 启动：" + record.title + "（" + record.projectPath + "）\r\n");
       if (!this.canSpawn(record)) return false;
       const shell = await resolvePowerShell();
       if (!this.canSpawn(record)) return false;
@@ -1293,10 +1141,7 @@ export class ProjectRunnerService {
     const code = error instanceof RunnerError ? error.code : "internal";
     const message = messageOf(error);
     // 用户在这期间点了「停止」：这次失败只是取消的副作用，按 stopped 收尾，不要标成启动失败。
-    if (record.stopRequested === true && record.error === null) {
-      await this.finishIfActive(record, "启动已取消：" + message);
-      return this.snapshot(record);
-    }
+    if (record.stopRequested || record.status === 'stop-failed') return this.snapshot(record);
     record.error = {
       code: code,
       message: message,
@@ -1325,7 +1170,7 @@ export class ProjectRunnerService {
     while (true) {
       const record = this.records.get(key);
       if (record === undefined) return null;
-      if (!isActive(record) || record.status === "running") return this.snapshot(record);
+      if (!isActive(record) || record.status === 'running' || record.status === 'stop-failed') return this.snapshot(record);
       if (Date.now() >= deadline) return this.snapshot(record);
       await sleep(120);
     }
@@ -1476,7 +1321,6 @@ export class ProjectRunnerService {
     );
   }
 
-  /** 停止一个项目命令；返回前状态一定已经离开 running/stopping 并已落盘。 */
   /**
    * 停止一条命令。排队中（还没 spawn）也能停：状态立刻变 stopping，
    * flow 在下一个检查点看到「已不活跃」会自行退出，不会把进程拉起来。
@@ -1484,47 +1328,63 @@ export class ProjectRunnerService {
   async stop(projectPath, commandId) {
     const record = this.records.get(this.key(projectPath, commandId));
     if (!isActive(record)) return false;
+    if (record.stopFlow) return record.stopFlow;
+    record.stopFlow = this.stopRecord(record).finally(() => { record.stopFlow = null; });
+    return record.stopFlow;
+  }
+
+  async stopRecord(record) {
     record.stopRequested = true;
-    if (record.status !== "stopping") record.status = "stopping";
+    record.status = 'stopping';
     if (record.ready !== null) record.ready = false;
-    await this.persist();
-    await this.terminate(record);
+    try {
+      await this.persist();
+      if (isActive(record)) await this.terminate(record);
+    } catch (error) {
+      if (!isActive(record)) return true;
+      record.stopRequested = false;
+      record.status = 'stop-failed';
+      record.error = { code: error.code ?? 'stop-failed', message: messageOf(error), details: { pid: record.pid } };
+      await this.persist();
+      throw error;
+    }
     return true;
   }
 
-  /** 停一批命令：并行执行（每条都是异步 taskkill，串行会让 N 条命令耗时相加）。 */
-  async stopProject(projectPath) {
-    const targets = [];
-    for (const record of this.records.values()) {
-      if (isActive(record) && samePath(record.projectPath, projectPath)) targets.push(record);
-    }
-    const results = await Promise.all(targets.map((record) => {
-      // 用 record 自己的 projectPath 建 key，避免调用方路径写法不同导致停不掉。
-      return this.stop(record.projectPath, record.commandId).catch((error) => {
-        this.reportError("停止「" + record.title + "」失败", error);
-        return false;
-      });
-    }));
-    return results.filter((value) => value === true).length;
+  /** 先停依赖方；独立分支并发。保留本轮开始时的实例身份，不追杀后来启动的替代实例。 */
+  async stopProject(projectPath, commands) {
+    await this.init();
+    const stopIds = batchTargets(commands, projectPath, this.list(projectPath), 'stopAll');
+    const order = dependencyOrder(commands, stopIds, 'stop').reverse();
+    const dependents = new Map(stopIds.map(id => [id, []]));
+    const results = order.map(({ id: commandId, dependsOn }) => {
+      const key = this.key(projectPath, commandId);
+      const record = this.records.get(key);
+      const task = Promise.all(dependents.get(commandId)).then(async children => {
+        const failed = children.find(child => 'message' in child);
+        if (failed) return { commandId, message: `依赖方「${failed.commandId}」未能停止，保留其依赖` };
+        if (this.records.get(key) !== record) return { commandId, message: '运行实例已变化，请重新确认' };
+        return { commandId, stopped: await this.stop(projectPath, commandId) };
+      }).catch(error => ({ commandId, message: messageOf(error) }));
+      for (const id of dependsOn) dependents.get(id)?.push(task);
+      return task;
+    });
+    const completed = await Promise.all(results);
+    return { stopped: completed.filter(item => item.stopped).length, failures: completed.filter(item => 'message' in item) };
   }
 
   /**
    * 重启：先完整停止（含 graceful/force 两段），再重新启动。
-   * - options.takeOverExternal：停止后把这条命令的外部实例（声明端口占用者 + 归属该命令的进程）
-   *   一起结束，让「重启」对「外部运行中」的实例也成立：
-   *   结束外部实例 -> 等端口释放 -> 由插件重新启动 -> 之后才有实时日志。
+   * 只停止该命令已托管的实例，不扫描或结束其它候选进程。
    * - 端口释放留一段等待：Windows 上监听 socket 关闭比进程退出晚一点，
    *   不等待会让紧跟着的启动误判 port-conflict。
    */
   async restart(command, projectPath, options = {}) {
     await this.init();
     await this.stop(projectPath, command.id);
-    const startOptions = Object.assign({}, options);
-    delete startOptions.takeOverExternal;
-    if (options.takeOverExternal === true) await this.killExternalInstances(command, projectPath);
     const ports = Array.isArray(command.ports) ? command.ports.filter((port) => Number.isInteger(port)) : [];
     if (ports.length > 0) await this.waitPortsFree(ports, PORT_RELEASE_TIMEOUT_MS);
-    return this.start(command, projectPath, startOptions);
+    return this.start(command, projectPath, options);
   }
 
   /** 等声明端口从监听表里消失；超时也放行，由 start 的 assertPortsFree 给出带占用者的明确错误。 */
@@ -1547,7 +1407,7 @@ export class ProjectRunnerService {
 
   /**
    * 按依赖拓扑序「全部入队」：每条只建立 queued 记录就返回，依赖由各自的 flow 推进。
-   * 返回的 queued 是本次入队的全部命令 id（已运行中的也包含在内，状态以 runners 为准）。
+   * 返回的 queued 仅包含本次入队的命令，不重复计入已有活动实例。
    */
   async startAll(commands, projectPath) {
     await this.init();
@@ -1556,29 +1416,11 @@ export class ProjectRunnerService {
       throw new RunnerError("bad-request", "项目级运行需要项目路径", {});
     }
     const workspace = projectPath.trim();
-    const selected = commands.filter((command) => {
-      return command !== null && typeof command === "object"
-        && command.enabled !== false
-        && command.scope === "project"
-        && commandMatchesProject(command, workspace);
-    });
-    // 先整体做一次环检测：配置有环就整体拒绝，不要留下「启动了一半」的现场。
-    for (const command of selected) {
-      const cycle = findDependencyCycle(command.id, commands);
-      if (cycle !== null) {
-        throw new RunnerError("dependency-failed", "dependsOn 存在环：" + cycle.join(" -> "), { commandId: command.id });
-      }
-    }
-    const order = orderCommandsByDependencies(selected, commands);
-    const queued = [];
-    for (const command of order) {
-      await this.start(command, workspace, { commands: commands });
-      queued.push(command.id);
-    }
+    const startIds = batchTargets(commands, workspace, this.list(workspace), 'startAll');
+    const order = dependencyOrder(commands, startIds, 'start');
+    const queued = order.map(command => this.enqueue(command, workspace, commands).commandId);
     return { queued: queued, runners: this.list(workspace) };
   }
-
-  /** 端口诊断：项目内每条命令的每个 ports 端口一项，附带占用者完整信息与托管归属。 */
   /** 端口诊断：显式 projectPath 时只看该项目；省略时覆盖所有 project 作用域命令（按各自 projectRoot 标注）。 */
   /**
    * 运行实例诊断：
@@ -1695,17 +1537,16 @@ export class ProjectRunnerService {
 
   /**
    * 结束端口占用进程。
-   * - expectedPid：调用方看到并确认过的 pid；若端口已换成另一个进程则抛 port-changed，避免误杀。
+   * - PID、创建时间和唯一端口归属都必须与诊断记录一致。
    * - 托管 runner 的端口不杀（managed-port），让用户去停止对应命令。
    */
-  async killPort(projectPath, port, expectedPid) {
+  async killPort(projectPath, port, expected = {}) {
     await this.init();
     if (!Number.isInteger(port) || port < 0 || port > MAX_PORT) {
       throw new RunnerError("bad-request", "port 必须是 0–" + MAX_PORT + " 的整数", { port: port });
     }
-    if (expectedPid !== undefined && expectedPid !== null && (!Number.isInteger(expectedPid) || expectedPid <= 0)) {
-      throw new RunnerError("bad-request", "pid 必须是正整数", { pid: expectedPid });
-    }
+    requireIdentity(expected);
+    const expectedPid = expected.pid;
     const listeners = await this.probe.listenersFresh();
     const owners = listeners.byPort.get(port);
     if (owners === undefined) return { killed: false };
@@ -1717,7 +1558,7 @@ export class ProjectRunnerService {
       throw new RunnerError("internal", "无法读取进程表：" + messageOf(error), { port: port });
     }
     const occupant = describeOccupant(pid, snapshot);
-    if (Number.isInteger(expectedPid) && expectedPid !== pid) {
+    if (owners.size !== 1 || expectedPid !== pid || occupant.startedAt !== expected.startedAt) {
       throw new RunnerError(
         "port-changed",
         "端口 " + String(port) + " 现在被另一个进程占用（PID " + String(pid) + "），请重新确认",
@@ -1738,7 +1579,7 @@ export class ProjectRunnerService {
         { port: port, occupant: occupant, runnerCommandId: managed.runnerCommandId }
       );
     }
-    await this.killProcess(pid, true);
+    await this.killProcess(pid, true, false);
     const deadline = Date.now() + 3000;
     while (Date.now() < deadline) {
       const listeners = await this.probe.listenersFresh();
@@ -1752,10 +1593,9 @@ export class ProjectRunnerService {
    * 一条命令当前的外部实例（不是任何托管 runner 的进程树）：
    *   1) 声明端口上的非托管监听者（带 port 的条目）；
    *   2) 可执行文件位于命令 cwd 之下、且没有声明端口的进程（Tauri 客户端这类）。
-   * 返回 [{ kind: "port"|"process", port?, pid, occupant }]，按发现顺序去重。
+   * 候选与探测数据一起返回，接管不得重选目标。
    */
   async externalInstances(command, projectPath) {
-    if (command === null || command === undefined || typeof command !== "object") return [];
     let listeners;
     let snapshot;
     let tree;
@@ -1797,39 +1637,7 @@ export class ProjectRunnerService {
         }
       }
     }
-    return instances;
-  }
-
-  /** 结束一条命令的所有外部实例（「重启并接管」用）。返回被结束的 pid 列表。 */
-  async killExternalInstances(command, projectPath) {
-    let instances;
-    try {
-      instances = await this.externalInstances(command, projectPath);
-    } catch (error) {
-      // 读不到端口/进程表时不能静默跳过：那样用户以为做了接管，实际还是外部实例在跑。
-      throw error instanceof RunnerError ? error : new RunnerError("internal", messageOf(error), { commandId: command.id });
-    }
-    const killed = [];
-    for (const instance of instances) {
-      await this.killProcess(instance.pid, true);
-      killed.push(instance.pid);
-    }
-    if (killed.length > 0) {
-      const deadline = Date.now() + PORT_RELEASE_TIMEOUT_MS;
-      while (Date.now() < deadline) {
-        let alive = false;
-        try {
-          const table = await this.probe.tableFresh(killed);
-          alive = killed.some((pid) => table.has(pid));
-        } catch (error) {
-          this.reportError("无法校验外部实例是否退出", error);
-          break;
-        }
-        if (!alive) break;
-        await sleep(150);
-      }
-    }
-    return killed;
+    return { instances, tree, listeners, snapshot };
   }
 
   /**
@@ -1851,7 +1659,8 @@ export class ProjectRunnerService {
     if (isActive(existing)) {
       return { runner: this.snapshot(existing), adopted: false, reason: "already-managed" };
     }
-    const instances = await this.externalInstances(command, workspace);
+    requireIdentity(options);
+    const { instances, tree, listeners, snapshot } = await this.externalInstances(command, workspace);
     if (instances.length === 0) {
       throw new RunnerError(
         "no-external-instance",
@@ -1859,41 +1668,23 @@ export class ProjectRunnerService {
         { commandId: command.id, projectPath: workspace }
       );
     }
-    const expectedPid = Number.isInteger(options.pid) ? options.pid : undefined;
-    const primary = expectedPid === undefined ? instances[0] : instances.find((item) => item.pid === expectedPid);
-    if (primary === undefined) {
+    const expectedPid = options.pid;
+    const primary = instances.find(item => item.pid === expectedPid && item.occupant.startedAt === options.startedAt);
+    if (!primary) {
       throw new RunnerError(
         "instance-changed",
         "要接管的外部实例（PID " + String(expectedPid) + "）已经不在了，请刷新后用新的 PID 重试",
         { commandId: command.id, pid: expectedPid, instances: instances.map((item) => ({ pid: item.pid, kind: item.kind, port: item.port })) }
       );
     }
-    // 接管目标本来就已按「声明端口 / 命令 cwd」归属到这条命令，所以不再用 related 硬拦
-    // （uvicorn、cargo tauri 这类命令行里不带项目路径的实例否则永远接管不了）。
-    // 命令行里没有项目路径时带一条警告回去，日志里也留痕，用户能看出接管的是哪个进程。
-    const related = instances.some((item) => item.occupant !== undefined && item.occupant.related === true);
+    const related = primary.occupant.related;
     const warning = related
       ? ""
       : "该实例的命令行里没有项目路径，按「声明端口/命令目录」归属接管：" + occupantText(primary.occupant);
     const ports = Array.isArray(command.ports) ? command.ports.filter((port) => Number.isInteger(port)) : [];
     const readyPort = Number.isInteger(command.readyPort) ? command.readyPort : null;
     const cwd = this.effectiveCwd(command, workspace);
-    let tree;
-    try {
-      tree = await this.probe.treeFresh();
-    } catch (error) {
-      this.reportError("无法读取进程树，接管后端口信息可能不完整", error);
-      tree = new Map();
-    }
-    let listeners;
-    try {
-      listeners = await this.probe.listenersFresh();
-    } catch (error) {
-      this.reportError("无法读取端口监听表，接管时就绪状态未知", error);
-      listeners = { byPort: new Map(), byPid: new Map() };
-    }
-    const createdAt = primary.occupant !== undefined && typeof primary.occupant.startedAt === "string" ? primary.occupant.startedAt : "";
-    const createdMs = createdAt === "" ? Number.NaN : Date.parse(createdAt);
+    const createdAt = primary.occupant.startedAt;
     const actualPorts = ports.length === 0
       ? []
       : [...treeListeningPorts(primary.pid, tree, listeners).ports].sort((left, right) => left - right);
@@ -1907,11 +1698,11 @@ export class ProjectRunnerService {
       ports: ports,
       readyPort: readyPort,
       readyTimeoutMs: Number.isInteger(command.readyTimeoutMs) ? command.readyTimeoutMs : DEFAULT_READY_TIMEOUT_MS,
-      logPath: this.logPathFor(workspace, command.id),
+      logPath: this.logs.pathFor(workspace, command.id),
       marker: "",
       pid: primary.pid,
       pidCreatedAt: createdAt,
-      startedAt: Number.isFinite(createdMs) ? createdMs : Date.now(),
+      startedAt: Date.parse(createdAt),
       adoptedAt: Date.now(),
       adopted: true,
       external: true,
@@ -1929,9 +1720,15 @@ export class ProjectRunnerService {
     record.exited = new Promise((resolve) => {
       record.resolveExited = resolve;
     });
+    if (!(await this.externalAlive(record))) {
+      throw new RunnerError("instance-changed", "接管目标已变化，请重新诊断", { pid: primary.pid });
+    }
+    if (isActive(this.records.get(key)) || this.findManagedRunner(primary.pid, snapshot).managed) {
+      throw new RunnerError("already-managed", "该命令或进程已被接管", { pid: primary.pid });
+    }
     this.records.set(key, record);
     const where = primary.kind === "port" ? "占用端口 " + String(primary.port) : "归属本命令 cwd";
-    await appendLogLine(
+    await this.noteLog(
       record.logPath,
       "\r\n[dsh-runner] " + new Date().toLocaleString() + " 接管外部实例：" + occupantText(primary.occupant) + "（" + where + "）\r\n"
         + (warning === "" ? "" : "[dsh-runner] 注意：" + warning + "\r\n")
@@ -1962,18 +1759,15 @@ export class ProjectRunnerService {
     return true;
   }
 
-  /** 外部接管实例是否还活着（pid 存在 + 创建时间一致）。读不到进程表时保守认为还活着。 */
   async externalAlive(record) {
-    const pid = record.pid;
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    let table;
-    try {
-      table = await this.probe.table([pid]);
-    } catch (error) {
-      this.reportError("无法校验外部实例状态", error);
-      return true;
-    }
-    return isSameProcess(record, table.get(pid));
+    const table = await this.probe.tableFresh([record.pid]);
+    const info = table.get(record.pid);
+    if (info && !info.createdAt) throw new RunnerError("identity-unavailable", "无法验证进程创建时间", { pid: record.pid });
+    return isSameProcess(record, info);
+  }
+
+  async stopExternal(record, force) {
+    if (await this.externalAlive(record)) await this.killProcess(record.pid, force, false);
   }
 
   /** 等外部实例真正退出（没有 child 句柄，只能按 pid + 创建时间轮询）。 */
@@ -2056,58 +1850,17 @@ export class ProjectRunnerService {
     return { focused: true, pid: chosen.pid, title: chosen.title };
   }
 
-  logPathFor(projectPath, commandId) {
-    return path.join(this.logDir, projectHash(projectPath), safeFilePart(commandId) + ".log");
+  async noteLog(file, text) {
+    try { await this.logs.append(file, text); }
+    catch (error) { this.reportError("写入运行日志失败：" + file, error); }
   }
 
-  /** 读取日志末尾 maxBytes（UTF-8）；文件不存在返回空文本。 */
-  async readLog(commandId, projectPath, maxBytes) {
-    if (typeof commandId !== "string" || commandId.trim() === "") {
-      throw new RunnerError("bad-request", "log 需要 commandId", {});
-    }
-    let limit = LOG_DEFAULT_MAX_BYTES;
-    if (maxBytes !== undefined && maxBytes !== null) {
-      if (!Number.isInteger(maxBytes) || maxBytes < LOG_MIN_MAX_BYTES || maxBytes > LOG_MAX_MAX_BYTES) {
-        throw new RunnerError("bad-request", "maxBytes 必须是 " + LOG_MIN_MAX_BYTES + "–" + LOG_MAX_MAX_BYTES + " 的整数", { maxBytes: maxBytes });
-      }
-      limit = maxBytes;
-    }
-    const logPath = this.logPathFor(projectPath, commandId);
-    let stats;
-    try {
-      stats = await stat(logPath);
-    } catch (error) {
-      if (error !== null && error !== undefined && error.code === "ENOENT") {
-        return { text: "", bytes: 0, path: logPath, truncated: false };
-      }
-      throw new Error("读取日志失败：" + logPath + "：" + messageOf(error));
-    }
-    const totalBytes = stats.size;
-    if (totalBytes === 0) return { text: "", bytes: 0, path: logPath, truncated: false };
-    const start = Math.max(0, totalBytes - limit);
-    const length = totalBytes - start;
-    const handle = await openFile(logPath, "r");
-    try {
-      const buffer = Buffer.alloc(length);
-      await handle.read(buffer, 0, length, start);
-      let offset = 0;
-      // 从文件中间截断时跳过被切断的 UTF-8 延续字节，避免开头出现替换字符。
-      while (offset < buffer.length && (buffer[offset] & 0xc0) === 0x80) offset += 1;
-      return { text: buffer.subarray(offset).toString("utf8"), bytes: totalBytes, path: logPath, truncated: totalBytes > limit };
-    } finally {
-      await handle.close();
-    }
-  }
-
-  /** 清空日志（运行中也允许；追加 fd 是 FILE_APPEND_DATA，会从新 EOF 继续写）。 */
-  async clearLog(commandId, projectPath) {
-    if (typeof commandId !== "string" || commandId.trim() === "") {
-      throw new RunnerError("bad-request", "log/clear 需要 commandId", {});
-    }
-    const logPath = this.logPathFor(projectPath, commandId);
-    await mkdir(path.dirname(logPath), { recursive: true });
-    await writeFile(logPath, "", "utf8");
-    return { cleared: true, path: logPath };
+  async managedAlive(record) {
+    if (record.child) return isActive(record);
+    const info = (await this.probe.tableFresh([record.pid])).get(record.pid);
+    if (!info) return false;
+    if (!info.commandLine) throw new RunnerError('identity-unavailable', '无法验证托管进程标记', { pid: record.pid });
+    return info.commandLine.includes(record.marker);
   }
 
   async terminate(record) {
@@ -2120,34 +1873,35 @@ export class ProjectRunnerService {
     }
     // 外部接管：没有 child 句柄可等，退出判定走 pid + 创建时间。
     if (record.external === true) {
-      await this.killProcess(pid, false);
+      await this.stopExternal(record, false);
       if (await this.waitExternalExit(record, STOP_GRACEFUL_WAIT_MS)) {
         await this.finishIfActive(record, "已结束外部实例（PID " + String(pid) + "）");
         return;
       }
-      await this.killProcess(pid, true);
+      await this.stopExternal(record, true);
       const externalRemaining = Math.max(0, STOP_TIMEOUT_MS - (Date.now() - startedAt));
       if (await this.waitExternalExit(record, externalRemaining)) {
         await this.finishIfActive(record, "已强制结束外部实例（PID " + String(pid) + "）");
         return;
       }
-      await this.finishIfActive(record, "外部实例未在超时内确认退出，状态按已停止记录");
-      return;
+      throw new RunnerError("stop-timeout", "未能确认外部实例退出，请刷新状态", { pid });
     }
     // 第一段：温和终止（不带 /F），给进程自己清理的机会。
+    if (!(await this.managedAlive(record))) return this.finishIfActive(record);
     await this.killProcess(pid, false);
     if (await this.waitExit(record, STOP_GRACEFUL_WAIT_MS)) {
       await this.finishIfActive(record);
       return;
     }
     // 第二段：2s 后仍活着，强制终止整棵进程树。
+    if (!(await this.managedAlive(record))) return this.finishIfActive(record);
     await this.killProcess(pid, true);
     const remaining = Math.max(0, STOP_TIMEOUT_MS - (Date.now() - startedAt));
     if (await this.waitExit(record, remaining)) {
       await this.finishIfActive(record);
       return;
     }
-    await this.finishIfActive(record, "进程未在超时内确认退出，状态按已停止记录");
+    throw new RunnerError('stop-timeout', '未能确认进程退出，请检查日志后重试停止', { pid });
   }
 
   async finishIfActive(record, note) {
@@ -2161,12 +1915,15 @@ export class ProjectRunnerService {
       await Promise.race([record.exited, sleep(timeoutMs)]);
       return !isActive(record);
     }
+    // Host 重启后没有 child 句柄，不能依赖 exit 事件，也不能只读内存里的 stopping。
     const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
+    do {
       if (!isActive(record)) return true;
-      await sleep(100);
-    }
-    return !isActive(record);
+      if (!(await this.managedAlive(record))) return true;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      await sleep(Math.min(100, remaining));
+    } while (true);
   }
 
   async finish(record, status, exitCode, signal, note, error) {
@@ -2183,7 +1940,7 @@ export class ProjectRunnerService {
     const hadProcess = typeof record.pid === "number" && record.pid > 0;
     const signalText = signal === undefined || signal === null ? "" : ", signal=" + signal;
     const codeText = record.exitCode === undefined ? "unknown" : String(record.exitCode);
-    await appendLogLine(
+    await this.noteLog(
       record.logPath,
       noteText + (hadProcess ? "\r\n[dsh-runner] 进程结束（code=" + codeText + signalText + "）\r\n" : "")
     );
@@ -2196,7 +1953,7 @@ export class ProjectRunnerService {
     }
     await this.persist();
     // 状态/落盘先定稿，再做残留清理（清理要查进程树，不能拖慢 stop/finish 的可见状态）。
-    if (record.stopRequested !== true && (status === "failed" || status === "exited")) {
+    if (!record.external && !record.stopRequested && (status === "failed" || status === "exited")) {
       try {
         await this.killRemainingDescendants(record);
       } catch (error) {
@@ -2220,18 +1977,19 @@ export class ProjectRunnerService {
       this.reportError("无法读取进程树，跳过残留子进程清理", error);
       return;
     }
+    if (snapshot.has(rootPid)) return; // 根 PID 已复用，不能信任此树。
     const pids = collectTreePids(rootPid, tree);
     pids.delete(rootPid);
     for (const pid of pids) {
       const info = snapshot.get(pid);
       if (info === undefined) continue;
       const created = typeof info.createdAt === "string" ? Date.parse(info.createdAt) : Number.NaN;
-      if (Number.isFinite(created) && created + 2000 < record.startedAt) continue;
+      if (!Number.isFinite(created) || created < record.startedAt) continue;
       await this.killProcess(pid, true);
     }
   }
 
-  async killProcess(pid, force) {
+  async killProcess(pid, force, includeTree = true) {
     if (typeof pid !== "number" || !Number.isFinite(pid) || pid <= 0) return;
     if (process.platform !== "win32") {
       try {
@@ -2242,7 +2000,8 @@ export class ProjectRunnerService {
       probe.invalidate();
       return;
     }
-    const args = ["/PID", String(pid), "/T"];
+    const args = ["/PID", String(pid)];
+    if (includeTree) args.push("/T");
     if (force === true) args.push("/F");
     try {
       await runCommand("taskkill.exe", args, { timeoutMs: 8000 });
@@ -2270,7 +2029,6 @@ export class ProjectRunnerService {
       pid: record.pid === undefined ? null : record.pid,
       startedAt: Number.isFinite(record.startedAt) ? record.startedAt : Date.now(),
       logPath: record.logPath,
-      logBytes: this.logBytes(record.logPath),
       adopted: record.adopted === true,
       external: record.external === true,
       pidCreatedAt: typeof record.pidCreatedAt === "string" ? record.pidCreatedAt : "",
@@ -2286,15 +2044,6 @@ export class ProjectRunnerService {
     };
   }
 
-  /** 日志字节数；读不到（文件被删/占用）按 0 处理——纯展示字段，显式忽略。 */
-  logBytes(logPath) {
-    try {
-      return statSync(logPath).size;
-    } catch (error) {
-      return 0;
-    }
-  }
-
   list(projectPath) {
     const all = [...this.records.values()];
     const filtered = typeof projectPath === "string" && projectPath.trim() !== ""
@@ -2305,10 +2054,14 @@ export class ProjectRunnerService {
 
   /** 插件卸载/进程退出前落盘；不杀任何子进程（项目级后台任务继续运行，下次启动接管）。 */
   async shutdown() {
-    await this.persist();
+    // 交接后，旧 child 的迟到 exit 事件不得覆盖下一任 Host 的状态。
+    const pending = this.persist();
+    this.closed = true;
+    await pending;
   }
 
   persist() {
+    if (this.closed) return this.persistQueue;
     this.persistQueue = this.persistQueue
       .then(() => this.writeState())
       .catch((error) => {
@@ -2322,7 +2075,6 @@ export class ProjectRunnerService {
     for (const record of this.records.values()) {
       if (!isActive(record)) continue;
       runners.push({
-        key: record.key,
         projectPath: record.projectPath,
         commandId: record.commandId,
         title: record.title,
@@ -2331,15 +2083,13 @@ export class ProjectRunnerService {
         ports: record.ports,
         readyPort: record.readyPort,
         readyTimeoutMs: record.readyTimeoutMs,
-        logPath: record.logPath,
         marker: record.marker,
         pid: record.pid === undefined ? null : record.pid,
         pidCreatedAt: typeof record.pidCreatedAt === "string" ? record.pidCreatedAt : "",
         startedAt: record.startedAt,
         adopted: record.adopted === true,
         adoptedAt: Number.isFinite(record.adoptedAt) ? record.adoptedAt : null,
-        external: record.external === true,
-        treePids: Array.isArray(record.treePids) ? record.treePids.slice() : []
+        external: record.external === true
       });
     }
     const payload = JSON.stringify({

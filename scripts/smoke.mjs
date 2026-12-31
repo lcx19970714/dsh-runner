@@ -1,9 +1,9 @@
-// dsh-runner 0.29.0 的离线冒烟测试（CI 与本地都用它）。
+// dsh-runner 的离线冒烟测试（CI 与本地都用它）。
 //
 // 覆盖（SPEC 第 5 节 smoke 要求）：
 // 1. 用假的 window.__ModuleLoader__ / react / localStorage 执行 client.js，确认模块 id 与注入；
-// 2. client.js 的 PLUGIN_VERSION 与 package.json version 一致（0.29.0）；
-// 3. slot 注册集合恰为 6 个：conversation.composer.dock / main / sidebar.panellist /
+// 2. 客户端构建版本与 package.json version 一致；
+// 3. slot 注册集合恰为 7 个：conversation.composer.dock / main / sidebar.panellist / shell.overlay /
 //    settings.section / plugins.detail.badge / plugins.detail.section；
 // 4. __test 纯函数断言：stripAnsi / formatUptime / formatBytes / commandMatchesProject /
 //    visibleCommandsForProject / runnerStatusText / occupantSummary / formatProcessChain /
@@ -40,8 +40,9 @@ new Function("window", source)(globalThis.window);
 assert.ok(registration !== null, "client.js 必须通过 window.__ModuleLoader__.load 注册");
 assert.equal(registration.id, "dsh-runner", "client.js 的模块 id 必须等于包名");
 
-// ---- 2. 假 react（只实现 client.js 用到的 hook；不提供 useSyncExternalStore，走 fallback shim）----
+// ---- 2. DSH 共享 React 接口 ----
 const reactStub = {
+  useSyncExternalStore(_subscribe, get) { return get(); },
   createElement(type, props, ...children) {
     return { type, props: props === null || props === undefined ? {} : props, children };
   },
@@ -58,18 +59,26 @@ const reactStub = {
 };
 const moduleExports = registration.factory((name) => {
   if (name === "react") return reactStub;
+  if (name === 'react-dom') return {createPortal: node => node};
   throw new Error("client.js 出现了未预期的 require: " + name);
 });
 assert.equal(moduleExports.name, "dsh-runner");
 assert.deepEqual(moduleExports.inject, ["slots", "connection", "contextMenus", "layout"]);
 
-const __test = moduleExports.__test;
-assert.notEqual(__test, undefined, "client.js 必须导出 __test 纯函数入口");
+assert.deepEqual(Object.keys(moduleExports).sort(), ['apply', 'inject', 'name']);
+import { commandMatchesProject } from '../project-scope.js';
+import { adoptionCandidates, buildRunnerSections, confirmedOccupant, externalOccupancyForCommand, headerActionsFor, openActionUrl, rowActionsFor, visibleCommandsForProject } from '../src/client/commands.js';
+import { formatBytes, formatProcessChain, formatProcessChildren, formatUptime, occupantSummary, runnerStatusText, stripAnsi } from '../src/client/format.js';
+import { headerMenuPlacement } from '../src/client/menu-placement.js';
+import { isProjectCollapsed, projectColorOf, toggleCollapsedProject } from '../src/client/project-style.js';
+const __test = { adoptionCandidates, buildRunnerSections, commandMatchesProject, confirmedOccupant, externalOccupancyForCommand, headerActionsFor, openActionUrl, rowActionsFor, visibleCommandsForProject, formatBytes, formatProcessChain, formatProcessChildren, formatUptime, occupantSummary, runnerStatusText, stripAnsi, headerMenuPlacement, isProjectCollapsed, projectColorOf, toggleCollapsedProject };
 assert.deepEqual(
   Object.keys(__test).sort(),
   [
+    "adoptionCandidates",
     "buildRunnerSections",
     "commandMatchesProject",
+    "confirmedOccupant",
     "externalOccupancyForCommand",
     "formatBytes",
     "formatProcessChain",
@@ -90,11 +99,7 @@ assert.deepEqual(
   "__test 只应包含契约要求的纯函数"
 );
 
-// ---- 3. 版本一致性（source 里的 PLUGIN_VERSION 必须与 package.json 一致）----
-const versionMatch = /var PLUGIN_VERSION = "([^"]+)";/.exec(source);
-assert.ok(versionMatch !== null, "client.js 必须有 PLUGIN_VERSION 常量");
-assert.equal(versionMatch[1], manifest.version, "PLUGIN_VERSION 必须与 package.json version 一致");
-assert.equal(manifest.version, "0.29.0", "目标版本是 0.29.0");
+assert.ok(source.startsWith(`// dsh-runner ${manifest.version} |`));
 
 // Menu placement uses viewport coordinates; verify each edge and bottom flip.
 for (const [rect, w, h] of [
@@ -140,7 +145,7 @@ assert.equal(__test.commandMatchesProject(projectCommand, "H:\\Limob-windows"), 
 assert.equal(__test.commandMatchesProject(projectCommand, "h:/limob-windows/src-tauri"), true);
 assert.equal(__test.commandMatchesProject(projectCommand, "H:\\Other"), false);
 assert.equal(__test.commandMatchesProject(projectCommand, undefined), false);
-assert.equal(__test.commandMatchesProject({ scope: "global" }, "H:\\Limob-windows"), false);
+assert.equal(__test.commandMatchesProject({ scope: "global" }, "H:\\Limob-windows"), true);
 
 const configFixture = {
   version: 2,
@@ -251,9 +256,20 @@ assert.equal(__test.runnerStatusText("failed"), "启动失败");
 assert.equal(__test.runnerStatusText("idle"), "未运行");
 assert.equal(__test.runnerStatusText("queued"), "排队中");
 
-// 行内动作（0.24.0）：外部运行中 -> 接管 + 重启；已接管 -> 停止 + 重启；其余按状态
+// 未接管的进程必须先按身份选择，不提供批量结束入口。
+const confirmed = { pid: 101, startedAt: '2026-01-02T12:00:00Z', managed: false };
+assert.equal(__test.confirmedOccupant([{ occupant: confirmed }]), confirmed);
+for (const items of [[], [{}], [{ occupant: { pid: 101, managed: false } }], [{ occupant: { ...confirmed, managed: true } }], [{ occupant: confirmed }, {}]]) {
+  assert.equal(__test.confirmedOccupant(items), null);
+}
+const candidates = __test.adoptionCandidates([
+  { projectPath: 'C:/app', commandId: 'api', kind: 'process', processes: [{ pid: 101, createdAt: confirmed.startedAt }, { pid: 102, createdAt: confirmed.startedAt }] },
+  { projectPath: 'C:/other', commandId: 'api', listening: true, occupant: { ...confirmed, pid: 103 } }
+], 'api', 'C:/app');
+assert.deepEqual(candidates.map(item => item.pid), [101, 102]);
+assert.equal(candidates[1].startedAt, confirmed.startedAt);
 const externalRow = __test.rowActionsFor({ status: "external", hasRunner: false, external: true, canAct: true });
-assert.deepEqual(externalRow, { adopt: true, start: false, stop: false, restart: true, label: "接管" }, "外部运行中必须能接管且能重启");
+assert.deepEqual(externalRow, { adopt: true, start: false, stop: false, restart: false, label: "接管" });
 assert.deepEqual(
   __test.rowActionsFor({ status: "running", hasRunner: true, external: false, canAct: true }),
   { adopt: false, start: false, stop: true, restart: true, label: "启动" },
@@ -261,8 +277,8 @@ assert.deepEqual(
 );
 assert.deepEqual(
   __test.rowActionsFor({ status: "idle", hasRunner: false, external: false, canAct: true }),
-  { adopt: false, start: true, stop: false, restart: true, label: "启动" },
-  "未运行：可以启动（重启等价于启动）"
+  { adopt: false, start: true, stop: false, restart: false, label: "启动" },
+  "未运行只显示启动"
 );
 assert.deepEqual(
   __test.rowActionsFor({ status: "stopping", hasRunner: true, external: false, canAct: true }),

@@ -12,19 +12,11 @@ import os from "node:os";
 import path from "node:path";
 import { RpcId, clientRequestSchema } from "@deepseek-ai/dsh-client-connection";
 import { defineTool } from "@deepseek-ai/dsh-tools";
-import {
-  ConfigError,
-  createCommand,
-  deleteCommand,
-  findCommand,
-  loadConfig,
-  normalizePath,
-  reorderCommands,
-  saveConfigFile,
-  setUi,
-  updateCommand
-} from "./host-config.js";
-import { ProjectRunnerService, RunnerError, commandMatchesProject } from "./host-runner.js";
+import { ConfigError } from './host-config.js';
+import { ConfigStore } from "./host-config-store.js";
+import { LogRequestError } from "./host-log-store.js";
+import { ProjectRunnerService, RunnerError } from './host-runner.js';
+import { batchTargets, commandMatchesProject, isActiveStatus } from './project-scope.js';
 import { loadUiState, saveUiState } from "./host-ui-state.js";
 
 export const name = "dsh-runner";
@@ -33,6 +25,7 @@ export const inject = ["tools"];
 
 /** 配置文件固定位置：无环境变量覆盖、无旧路径迁移。 */
 export const CONFIG_PATH = path.join(os.homedir(), ".dsh", "dsh-runner", "commands.json");
+const configStore = new ConfigStore(CONFIG_PATH);
 /** 面板 UI 偏好（项目分组的折叠状态）固定与 commands.json 同目录。 */
 export const UI_STATE_PATH = path.join(path.dirname(CONFIG_PATH), "ui-state.json");
 
@@ -95,95 +88,21 @@ function reportHostError(logger, message, error) {
   console.error(text, error);
 }
 
-/** 读取配置；加载期被丢弃的非法命令逐条写 Host 日志。 */
-async function loadHostConfig(logger) {
-  const loaded = await loadConfig(CONFIG_PATH);
-  for (const message of loaded.errors) reportHostError(logger, message);
-  return loaded;
-}
-
-/** 容错读 Host 服务：插件上下文与会话上下文不一定都暴露同一个服务。 */
-function getHostService(source, key) {
-  try {
-    if (source === null || source === undefined || typeof source.get !== "function") return undefined;
-    const value = source.get(key);
-    return value === undefined ? undefined : value;
-  } catch (error) {
-    return undefined;
-  }
-}
-
-/**
- * 当前 AI 调用所在会话的「项目根路径」（用于项目作用域的默认值）。
- *
- * 第一性原理：项目作用域要匹配的是会话所属的 DSH 工作区（workspace），
- * 不是会话当前 cwd。两者可能不同（会话可能在子目录里），用 cwd 当 projectRoot
- * 会让命令只在那个子目录会话里出现。因此优先从 workspaceRegistry 反查
- * 包含该 session 的工作区，取不到再回退 cwd。
- */
-
-/**
- * 读取工作区的「主目录」。
- *
- * DSH 0.4 起 Workspace 不再带 path：目录属于工作区的默认环境，必须通过
- * registry.environments.mainDirectory(workspace.defaultEnvironmentId) 读取。
- * 旧的 workspace.path 仅作为旧注册表/测试替身的回退保留。
- */
 export function workspaceMainDirectory(registry, workspace) {
-  if (workspace === undefined || workspace === null) return undefined;
-  const environments = registry !== undefined && registry !== null ? registry.environments : undefined;
-  const environmentId = typeof workspace.defaultEnvironmentId === "string" ? workspace.defaultEnvironmentId : "";
-  if (environmentId !== "" && environments !== undefined && environments !== null
-    && typeof environments.mainDirectory === "function") {
-    try {
-      const directory = environments.mainDirectory(environmentId);
-      if (typeof directory === "string" && directory.trim() !== "") return directory;
-    } catch (error) {
-      // 环境记录不可用或服务尚未就绪：交给调用方回退（旧字段或会话 cwd）。
-    }
-  }
-  return typeof workspace.path === "string" && workspace.path !== "" ? workspace.path : undefined;
+  return registry.environments.mainDirectory(workspace.defaultEnvironmentId);
 }
 
 export function sessionWorkspacePath(exec, ctx) {
-  const header = exec !== undefined && exec !== null && exec.agent !== undefined && exec.agent !== null && exec.agent.session !== undefined
-    ? exec.agent.session.header
-    : undefined;
-  const cwd = header !== undefined && header !== null && typeof header.cwd === "string" ? header.cwd.trim() : "";
-  const sessionId = header !== undefined && header !== null ? header.id : undefined;
-  const sources = [
-    exec !== undefined && exec !== null && exec.agent !== undefined && exec.agent !== null ? exec.agent.ctx : undefined,
-    ctx
-  ];
-  for (const source of sources) {
-    const registry = getHostService(source, "workspaceRegistry");
-    if (registry === undefined || registry === null || typeof registry.list !== "function") continue;
-    let workspaces;
-    try {
-      workspaces = registry.list();
-    } catch (error) {
-      // 取不到工作区列表时继续尝试下一个来源（不是吞错：下面还有 cwd 回退）。
-      continue;
-    }
-    if (!Array.isArray(workspaces)) continue;
-    if (sessionId !== undefined) {
-      const owner = workspaces.find((workspace) => {
-        return workspace !== null && workspace !== undefined && Array.isArray(workspace.sessionIds)
-          && workspace.sessionIds.indexOf(sessionId) !== -1
-          && workspaceMainDirectory(registry, workspace) !== undefined;
-      });
-      if (owner !== undefined) return workspaceMainDirectory(registry, owner);
-    }
-    if (cwd !== "") {
-      const byPath = workspaces.find((workspace) => {
-        const directory = workspaceMainDirectory(registry, workspace);
-        return directory !== undefined && normalizePath(directory) === normalizePath(cwd);
-      });
-      if (byPath !== undefined) return workspaceMainDirectory(registry, byPath);
-    }
-  }
-  return cwd !== "" ? cwd : undefined;
+  const session = exec.agent?.session?.header;
+  if (!session) return undefined;
+  const registry = exec.agent.ctx?.get('workspaceRegistry') ?? ctx.get('workspaceRegistry');
+  const owner = registry?.list().find(workspace => workspace.sessionIds.includes(session.id));
+  if (!owner) return session.cwd?.trim();
+  const directory = workspaceMainDirectory(registry, owner);
+  if (!directory) throw new RpcError('missing-directory', '当前工作区未设置主目录');
+  return directory;
 }
+
 
 /** 把 Tool 参数里出现的命令字段收集成 patch，避免 undefined 覆盖已有值。 */
 function pickCommandPatch(args) {
@@ -279,61 +198,36 @@ function resolveWaitMs(value) {
 /** 把内部错误映射成 RPC 结构化错误（未知错误一律 internal）。 */
 function toRpcError(error) {
   if (error instanceof RpcError) return error;
-  if (error instanceof ConfigError) return new RpcError("bad-request", error.message);
+  if (error instanceof ConfigError || error instanceof LogRequestError) return new RpcError("bad-request", error.message);
   if (error instanceof RunnerError) return new RpcError(error.code, error.message, error.details);
   return new RpcError("internal", messageOf(error));
 }
+// UI 和 AI 的删除约束必须在执行端生效，而不是依赖按钮是否禁用。
+async function changeConfig(runner, action, data, workspace) {
+  if (action === 'delete') {
+    await runner.init();
+    await runner.refresh();
+    if (runner.list().some(item => item.commandId === data.id && isActiveStatus(item.status))) {
+      throw new RpcError('command-active', '命令仍有活动实例，请先停止或解除接管');
+    }
+  }
+  return configStore.change(action, data, workspace);
+}
 
-/**
- * RPC 分派。
- * project/* 入口先 await runner.init()（启动对账），避免漏掉上次 Host 留下的运行中进程。
- */
-async function dispatch(runner, endpoint, payload, logger) {
-  if (endpoint.indexOf("project/") === 0) await runner.init();
+
+/** RPC 仅负责路由及请求格式。 */
+async function dispatch(runner, endpoint, payload) {
   const data = payload === undefined || payload === null ? {} : payload;
   if (!isPlainObject(data)) throw new RpcError("bad-request", endpoint + " 需要对象参数");
 
   if (endpoint === "config/get") {
-    const loaded = await loadHostConfig(logger);
-    return { config: loaded.config, filePath: CONFIG_PATH };
+    const loaded = await configStore.read();
+    return { config: loaded.config, revision: loaded.revision, filePath: CONFIG_PATH };
   }
-  if (endpoint === "config/create") {
-    if (!isPlainObject(data.command)) throw new RpcError("bad-request", "config/create 需要 {command}");
-    const loaded = await loadHostConfig(logger);
-    const created = createCommand(loaded.config, data.command);
-    const saved = await saveConfigFile(CONFIG_PATH, created.config);
-    return { config: saved, command: findCommand(saved, created.command.id) };
-  }
-  if (endpoint === "config/update") {
-    const commandId = requireString(data.id, "id");
-    if (!isPlainObject(data.patch)) throw new RpcError("bad-request", "config/update 需要 {id, patch}");
-    const loaded = await loadHostConfig(logger);
-    const updated = updateCommand(loaded.config, commandId, data.patch);
-    const saved = await saveConfigFile(CONFIG_PATH, updated.config);
-    return { config: saved, command: findCommand(saved, updated.command.id) };
-  }
-  if (endpoint === "config/delete") {
-    const commandId = requireString(data.id, "id");
-    const loaded = await loadHostConfig(logger);
-    const removed = deleteCommand(loaded.config, commandId);
-    const saved = await saveConfigFile(CONFIG_PATH, removed.config);
-    return { config: saved, deleted: true };
-  }
-  if (endpoint === "config/reorder") {
-    if (!Array.isArray(data.ids) || data.ids.some((item) => typeof item !== "string")) {
-      throw new RpcError("bad-request", "config/reorder 需要 {ids: string[]}");
-    }
-    const loaded = await loadHostConfig(logger);
-    const reordered = reorderCommands(loaded.config, data.ids);
-    const saved = await saveConfigFile(CONFIG_PATH, reordered.config);
-    return { config: saved };
-  }
-  if (endpoint === "config/ui") {
-    if (typeof data.visible !== "boolean") throw new RpcError("bad-request", "config/ui 需要 {visible: boolean}");
-    const loaded = await loadHostConfig(logger);
-    const updated = setUi(loaded.config, { visible: data.visible });
-    const saved = await saveConfigFile(CONFIG_PATH, updated.config);
-    return { config: saved };
+  if (endpoint.startsWith("config/")) {
+    const action = endpoint.slice("config/".length);
+    const result = await changeConfig(runner, action, data);
+    return { config: result.config, command: result.command, revision: result.revision };
   }
 
   if (endpoint === "ui/get") {
@@ -390,115 +284,94 @@ async function dispatch(runner, endpoint, payload, logger) {
     }
     return { uiState: await saveUiState(UI_STATE_PATH, next) };
   }
-  if (endpoint === "project/status") {
+  if (endpoint.startsWith("project/")) return runProjectAction(runner, endpoint.slice(8), data);
+  throw new RpcError("bad-request", "未知 endpoint：" + endpoint);
+}
+
+/** 面板与 AI 共用同一组运行操作。等待策略只属于调用方。 */
+async function runProjectAction(runner, action, data) {
+  await runner.init();
+  if (action === "status") {
     // projectPath 可省略：省略时返回所有项目的 runner（左侧运行面板的全局视图）。
     const projectPath = optionalProjectPath(data, "project/status");
     await runner.refresh();
-    return { runners: runner.list(projectPath) };
+    return { runners: runner.list(projectPath), configRevision: configStore.revision };
   }
-  if (endpoint === "project/start") {
+  if (action === "start" || action === "restart") {
     const projectPath = requireProjectPath(data);
     const commandId = requireCommandId(data);
-    const loaded = await loadHostConfig(logger);
+    const loaded = await configStore.read();
     const command = findRunnableCommand(loaded.config, commandId);
     assertCommandProject(command, projectPath);
-    const started = await runner.start(command, projectPath, { commands: loaded.config.commands });
+    const started = await runner[action](command, projectPath, { commands: loaded.config.commands });
     return { runner: started, runners: runner.list(projectPath) };
   }
-  if (endpoint === "project/stop") {
+  if (action === "stop") {
     const projectPath = requireProjectPath(data);
     const commandId = requireCommandId(data);
     const stopped = await runner.stop(projectPath, commandId);
     return { stopped: stopped, runners: runner.list(projectPath) };
   }
-  if (endpoint === "project/restart") {
+  if (action === 'startAll' || action === 'stopAll') {
     const projectPath = requireProjectPath(data);
-    const commandId = requireCommandId(data);
-    const loaded = await loadHostConfig(logger);
-    const command = findRunnableCommand(loaded.config, commandId);
-    assertCommandProject(command, projectPath);
-    const restarted = await runner.restart(command, projectPath, {
-      commands: loaded.config.commands,
-      // 外部运行中的实例：确认后先结束外部进程，再按托管方式启动（之后才有实时日志）。
-      takeOverExternal: data.takeOver === true
-    });
-    return { runner: restarted, runners: runner.list(projectPath) };
+    const { config: { commands } } = await configStore.read();
+    const expected = batchTargets(commands, projectPath, runner.list(projectPath), action);
+    if (data.targetIds !== undefined && JSON.stringify(expected) !== JSON.stringify(data.targetIds)) {
+      throw new RpcError('plan-changed', '本组操作目标已经变化，请刷新后重新确认');
+    }
+    if (action === 'startAll') return runner.startAll(commands, projectPath);
+    const result = await runner.stopProject(projectPath, commands);
+    return { ...result, runners: runner.list(projectPath) };
   }
-  if (endpoint === "project/startAll") {
-    const projectPath = requireProjectPath(data);
-    const loaded = await loadHostConfig(logger);
-    const result = await runner.startAll(loaded.config.commands, projectPath);
-    return { queued: result.queued, runners: result.runners };
-  }
-  if (endpoint === "project/stopAll") {
-    const projectPath = requireProjectPath(data);
-    const stopped = await runner.stopProject(projectPath);
-    return { stopped: stopped, runners: runner.list(projectPath) };
-  }
-  if (endpoint === "project/diagnose") {
+  if (action === "diagnose") {
     // projectPath 可省略：省略时诊断所有 project 作用域命令（按各自 projectRoot 标注）。
     const projectPath = optionalProjectPath(data, "project/diagnose");
-    const loaded = await loadHostConfig(logger);
+    const loaded = await configStore.read();
     const entries = await runner.diagnose(loaded.config.commands, projectPath);
     return { entries: entries };
   }
-  if (endpoint === "project/killPort") {
+  if (action === "killPort") {
     const projectPath = requireProjectPath(data);
-    if (!Number.isInteger(data.port)) throw new RpcError("bad-request", "project/killPort 需要 {projectPath, port}", { port: data.port });
-    if (data.pid !== undefined && data.pid !== null && (!Number.isInteger(data.pid) || data.pid <= 0)) {
-      throw new RpcError("bad-request", "project/killPort 的 pid 必须是正整数", { pid: data.pid });
-    }
-    const result = await runner.killPort(projectPath, data.port, data.pid === undefined || data.pid === null ? undefined : data.pid);
-    return { killed: result.killed, pid: result.pid, occupant: result.occupant };
+    return runner.killPort(projectPath, data.port, data);
   }
-  if (endpoint === "project/adopt") {
+  if (action === "adopt") {
     const projectPath = requireProjectPath(data);
     const commandId = requireCommandId(data);
-    const loaded = await loadHostConfig(logger);
+    const loaded = await configStore.read();
     const command = findRunnableCommand(loaded.config, commandId);
     assertCommandProject(command, projectPath);
     await runner.refresh();
-    const adopted = await runner.adopt(command, projectPath, {
-      pid: Number.isInteger(data.pid) ? data.pid : undefined
-    });
-    return {
-      runner: adopted.runner,
-      adopted: adopted.adopted === true,
-      reason: adopted.reason,
-      warning: typeof adopted.warning === "string" ? adopted.warning : "",
-      runners: runner.list(projectPath)
-    };
+    const adopted = await runner.adopt(command, projectPath, data);
+    return { ...adopted, runners: runner.list(projectPath) };
   }
-  if (endpoint === "project/release") {
+  if (action === "release") {
     const projectPath = requireProjectPath(data);
     const commandId = requireCommandId(data);
     await runner.refresh();
     const released = await runner.release(projectPath, commandId);
     return { released: released, runners: runner.list(projectPath) };
   }
-  if (endpoint === "project/focus") {
+  if (action === "focus") {
     const projectPath = requireProjectPath(data);
     const commandId = requireCommandId(data);
-    const loaded = await loadHostConfig(logger);
+    const loaded = await configStore.read();
     const command = loaded.config.commands.find((item) => item.id === commandId);
     if (command === undefined) throw new RpcError("not-found", "找不到命令：" + commandId, { commandId });
     assertCommandProject(command, projectPath);
     if (command.openAction?.type !== "window") throw new RpcError("bad-request", "命令未配置窗口打开动作", { commandId });
     return runner.focusWindow(projectPath, commandId, command.openAction.titleContains);
   }
-  if (endpoint === "project/log") {
+  if (action === "log") {
     const projectPath = requireProjectPath(data);
     const commandId = requireCommandId(data);
-    const log = await runner.readLog(commandId, projectPath, data.maxBytes);
-    return { text: log.text, bytes: log.bytes, path: log.path, truncated: log.truncated };
+    return runner.logs.read(projectPath, commandId, data);
   }
-  if (endpoint === "project/log/clear") {
+  if (action === "log/clear") {
     const projectPath = requireProjectPath(data);
     const commandId = requireCommandId(data);
-    await runner.clearLog(commandId, projectPath);
-    return { cleared: true };
+    return runner.logs.clear(projectPath, commandId);
   }
-  throw new RpcError("bad-request", "未知 endpoint：" + endpoint);
+  throw new RpcError("bad-request", "未知项目操作：" + action);
 }
 
 /** 统一的 RPC 响应信封（与 dsh-client-connection 的 client.rpc.call 对应）。 */
@@ -511,7 +384,7 @@ function respond(rpcId, result) {
 }
 
 /** 注册浏览器 RPC 路由（POST /api/dsh-runner/<endpoint>）。 */
-function registerRpc(ctx, runner, logger) {
+function registerRpc(ctx, runner) {
   for (const endpoint of RPC_ENDPOINTS) {
     const routePath = RPC_CHANNEL + "/" + RPC_NAMESPACE + "/" + endpoint;
     const method = RPC_NAMESPACE + "/" + endpoint;
@@ -535,7 +408,7 @@ function registerRpc(ctx, runner, logger) {
           }
           let result;
           try {
-            result = ok(await dispatch(runner, endpoint, message.payload, logger));
+            result = ok(await dispatch(runner, endpoint, message.payload));
           } catch (error) {
             const rpcError = toRpcError(error);
             result = fail(rpcError.code, rpcError.message, rpcError.details);
@@ -552,8 +425,12 @@ function registerRpc(ctx, runner, logger) {
   }
 }
 
+function toToolCommand({ env, ...command }) {
+  return { ...command, envKeys: Object.keys(env) };
+}
+
 /** 注册给 AI 的配置 Tool。 */
-function registerConfigTool(ctx, logger) {
+function registerConfigTool(ctx, runner) {
   ctx.tools.register(defineTool({
     name: "dsh_runner_config",
     host: "independent",
@@ -563,7 +440,8 @@ function registerConfigTool(ctx, logger) {
       + "When the user asks to add a startup/launch/run command for the current project, call create with command (and optional title); "
       + "scope defaults to project and projectRoot defaults to the workspace that owns the current session, so the command only appears in that project. "
       + "Use scope=global only when the user wants the command in every project. "
-      + "env is a JSON object of string values; ports lists the TCP ports the command listens on; "
+      + "env replaces the full environment map. Only envKeys are returned; omit env to preserve existing values. "
+      + "ports lists the TCP ports the command listens on; "
       + "readyPort (must be one of ports) makes dsh-runner wait until that port accepts connections; "
       + "readyTimeoutMs defaults to 120000; dependsOn lists ids of commands that must be started first. "
       + "This Tool only saves configuration — it does not execute anything. Use dsh_runner_run to start or stop long-running services (not terminal tools). "
@@ -603,87 +481,44 @@ function registerConfigTool(ctx, logger) {
     },
     async execute(args, exec) {
       if (args.action === "list") {
-        const loaded = await loadHostConfig(logger);
+        const loaded = await configStore.read();
         return {
           ok: true,
           filePath: CONFIG_PATH,
           exists: loaded.exists,
-          commands: loaded.config.commands,
+          commands: loaded.config.commands.map(toToolCommand),
           ui: loaded.config.ui
         };
       }
-      if (args.action === "create") {
-        if (typeof args.command !== "string" || args.command.trim() === "") throw new Error("create 需要 command（要执行的命令）");
-        const loaded = await loadHostConfig(logger);
-        const created = createCommand(loaded.config, pickCommandPatch(args), sessionWorkspacePath(exec, ctx));
-        const saved = await saveConfigFile(CONFIG_PATH, created.config);
-        return {
-          ok: true,
-          filePath: CONFIG_PATH,
-          command: findCommand(saved, created.command.id),
-          commands: saved.commands,
-          message: "已创建命令「" + created.command.title + "」"
-        };
-      }
-      if (args.action === "update") {
-        if (typeof args.id !== "string" || args.id.trim() === "") throw new Error("update 需要 id");
-        const loaded = await loadHostConfig(logger);
-        const updated = updateCommand(loaded.config, args.id.trim(), pickCommandPatch(args));
-        const saved = await saveConfigFile(CONFIG_PATH, updated.config);
-        return {
-          ok: true,
-          filePath: CONFIG_PATH,
-          command: findCommand(saved, updated.command.id),
-          commands: saved.commands,
-          message: "已修改命令「" + updated.command.title + "」"
-        };
-      }
-      if (args.action === "delete") {
-        if (typeof args.id !== "string" || args.id.trim() === "") throw new Error("delete 需要 id");
-        const loaded = await loadHostConfig(logger);
-        const removed = deleteCommand(loaded.config, args.id.trim());
-        const saved = await saveConfigFile(CONFIG_PATH, removed.config);
-        return {
-          ok: true,
-          filePath: CONFIG_PATH,
-          commands: saved.commands,
-          message: "已删除命令「" + removed.command.title + "」"
-        };
-      }
-      if (args.action === "reorder") {
-        if (!Array.isArray(args.ids)) throw new Error("reorder 需要 ids（完整排列）");
-        const loaded = await loadHostConfig(logger);
-        const reordered = reorderCommands(loaded.config, args.ids);
-        const saved = await saveConfigFile(CONFIG_PATH, reordered.config);
-        return {
-          ok: true,
-          filePath: CONFIG_PATH,
-          commands: saved.commands,
-          message: "已重排命令顺序"
-        };
-      }
-      throw new Error("未知 action：" + String(args.action));
+      const data = args.action === "create" ? { command: pickCommandPatch(args) }
+        : args.action === "update" ? { id: args.id, patch: pickCommandPatch(args) }
+        : { id: args.id, ids: args.ids };
+      const workspace = args.action === "create" ? sessionWorkspacePath(exec, ctx) : undefined;
+      const { command } = await changeConfig(runner, args.action, data, workspace);
+      if (args.action === "delete") return { ok: true, deletedId: command.id };
+      if (args.action === "reorder") return { ok: true, ids: args.ids };
+      return { ok: true, command: toToolCommand(command) };
     }
   }));
 }
 
 /** 注册给 AI 的运行 Tool（长驻服务入口）。 */
-function registerRunTool(ctx, runner, logger) {
+function registerRunTool(ctx, runner) {
   ctx.tools.register(defineTool({
     name: "dsh_runner_run",
     host: "independent",
     description:
       "Start/stop/inspect long-running project services managed by dsh-runner. "
       + "action=status shows the project's runners; start/stop/restart operate one command; "
-      + "startAll queues every enabled project-scope command in dependency order; stopAll stops them all; "
-      + "start/restart/startAll wait (bounded by waitMs) until the commands settle and report {ok,status,error}; "
+      + "startAll queues enabled commands owned by the exact project root and their dependencies. stopAll stops owned non-external project instances in reverse dependency order; inspect failures. "
+      + "start/restart/startAll wait up to waitMs; timedOut means the wait elapsed, not a service failure. startAll separates pending IDs from failures. "
       + "status/stopping states are reported on the runner record, so failures surface as runner.error rather than exceptions; "
       + "diagnose reports TCP ports occupied by non-managed processes (process name/PID/window title/parent chain); "
       + "adopt takes over an externally running instance of a command (it appears in the run panel and can then be stopped/restarted; "
       + "its stdout cannot be replayed, so use restart to relaunch it under management and get live logs); "
       + "release gives an adopted external instance back without killing it; "
-      + "restart with takeOver=true first ends the command's external instances (port occupants + processes under its cwd) and then starts it managed; "
-      + "killPort ends a confirmed non-managed port occupant (optionally verifying its pid); log returns the tail of a command's log. "
+      + "Restart only stops a managed instance. For adopt and killPort specify the confirmed pid and startedAt from diagnose. "
+      + "killPort ends a confirmed non-managed port occupant; log returns the tail of a command's log. "
       + "Use this Tool to start and stop long-running services (dev servers, watchers, backends). "
       + "Do NOT use terminal tools for long-running services — terminal tools are for short-lived commands; "
       + "services started in a terminal die with the tool session and have no managed log/port diagnostics. "
@@ -700,9 +535,10 @@ function registerRunTool(ctx, runner, logger) {
       commandId: { type: "string", description: "Command id for start/stop/restart/adopt/release/log; get it from dsh_runner_config action=list." },
       port: { type: "integer", description: "killPort only: TCP port whose non-managed occupant should be ended." },
       pid: { type: "integer", description: "killPort/adopt only: expected occupant pid from diagnose; rejects if the port/instance changed hands." },
-      takeOver: { type: "boolean", description: "restart only: end the command's external instances first, then start it managed (default false)." },
+      startedAt: { type: "string", description: "Required for killPort/adopt: exact occupant.startedAt or processes[].createdAt from diagnose." },
       waitMs: { type: "integer", description: "start/restart/startAll only: how long to wait for the commands to settle (default 120000, max 1800000). The Host returns immediately; this Tool polls until the command is running or failed." },
-      maxBytes: { type: "integer", description: "log only: max bytes of the tail to read (1024-1048576), default 65536." }
+      maxBytes: { type: "integer", description: "log only: max bytes of the tail to read (1024-1048576), default 65536." },
+      cursor: { type: "string", description: "log only: previous cursor for this command. Replace text on reset=true; otherwise append the returned delta." }
     },
     output: {
       schema: { type: "json" },
@@ -714,97 +550,28 @@ function registerRunTool(ctx, runner, logger) {
       if (projectPath === undefined || projectPath === "") {
         throw new Error("无法确定项目路径：请在项目会话中调用，或显式传 projectPath");
       }
-      await runner.init();
-      if (args.action === "status") {
-        await runner.refresh();
-        return { runners: runner.list(projectPath) };
+      const action = args.action;
+      const result = await runProjectAction(runner, action, { ...args, projectPath });
+      if (action !== "start" && action !== "restart" && action !== "startAll") return jsonSafe(result);
+
+      const ids = action === "startAll" ? result.queued : [result.runner.commandId];
+      const timeout = resolveWaitMs(args.waitMs);
+      const settled = await Promise.all(ids.map(async id => {
+        const record = await runner.settle(projectPath, id, timeout);
+        if (!record) throw new RunnerError("instance-changed", "等待期间运行记录已移除", { commandId: id });
+        return record;
+      }));
+      const pending = settled.filter(item => ["queued", "starting", "stopping"].includes(item.status));
+      const runners = runner.list(projectPath);
+      if (action !== "startAll") {
+        const [record] = settled;
+        return { ok: record.status === "running", timedOut: pending.length > 0,
+          status: record.status, error: record.error, runner: record, runners };
       }
-      if (args.action === "start" || args.action === "restart") {
-        const commandId = typeof args.commandId === "string" ? args.commandId.trim() : "";
-        if (commandId === "") throw new Error(args.action + " 需要 commandId");
-        const loaded = await loadHostConfig(logger);
-        const command = findRunnableCommand(loaded.config, commandId);
-        assertCommandProject(command, projectPath);
-        const queued = args.action === "start"
-          ? await runner.start(command, projectPath, { commands: loaded.config.commands })
-          : await runner.restart(command, projectPath, {
-            commands: loaded.config.commands,
-            takeOverExternal: args.takeOver === true
-          });
-        // Host 的 start 是「命令即返回」；AI 需要结论，所以由 Tool 轮询内存状态等它落定。
-        const settled = await runner.settle(projectPath, commandId, resolveWaitMs(args.waitMs));
-        const final = settled === null ? queued : settled;
-        return {
-          ok: final.status === "running",
-          status: final.status,
-          error: final.error,
-          runner: final,
-          runners: runner.list(projectPath)
-        };
-      }
-      if (args.action === "stop") {
-        const commandId = typeof args.commandId === "string" ? args.commandId.trim() : "";
-        if (commandId === "") throw new Error("stop 需要 commandId");
-        const stopped = await runner.stop(projectPath, commandId);
-        return { stopped: stopped, runners: runner.list(projectPath) };
-      }
-      if (args.action === "startAll") {
-        const loaded = await loadHostConfig(logger);
-        const result = await runner.startAll(loaded.config.commands, projectPath);
-        const waitMs = resolveWaitMs(args.waitMs);
-        const settled = await Promise.all(result.queued.map((commandId) => runner.settle(projectPath, commandId, waitMs)));
-        const failures = settled
-          .filter((item) => item !== null && item.status !== "running")
-          .map((item) => ({ commandId: item.commandId, title: item.title, status: item.status, error: item.error }));
-        return { queued: result.queued, runners: runner.list(projectPath), failures: failures };
-      }
-      if (args.action === "stopAll") {
-        const stopped = await runner.stopProject(projectPath);
-        return { stopped: stopped, runners: runner.list(projectPath) };
-      }
-      if (args.action === "diagnose") {
-        const loaded = await loadHostConfig(logger);
-        const entries = await runner.diagnose(loaded.config.commands, projectPath);
-        // 进程快照是任意系统进程的信息，字段随平台变化：统一 JSON 化后再返回。
-        return jsonSafe({ entries: entries });
-      }
-      if (args.action === "killPort") {
-        if (!Number.isInteger(args.port) || args.port < 0 || args.port > 65535) {
-          throw new Error("killPort 需要 0-65535 的整数 port");
-        }
-        if (args.pid !== undefined && args.pid !== null && (!Number.isInteger(args.pid) || args.pid <= 0)) {
-          throw new Error("killPort 的 pid 必须是正整数");
-        }
-        const result = await runner.killPort(projectPath, args.port, args.pid === undefined || args.pid === null ? undefined : args.pid);
-        return jsonSafe({ killed: result.killed, pid: result.pid, occupant: result.occupant });
-      }
-      if (args.action === "adopt" || args.action === "release") {
-        const commandId = typeof args.commandId === "string" ? args.commandId.trim() : "";
-        if (commandId === "") throw new Error(args.action + " 需要 commandId");
-        if (args.action === "release") {
-          const released = await runner.release(projectPath, commandId);
-          return { released: released, runners: runner.list(projectPath) };
-        }
-        const loaded = await loadHostConfig(logger);
-        const command = findRunnableCommand(loaded.config, commandId);
-        assertCommandProject(command, projectPath);
-        const adopted = await runner.adopt(command, projectPath, {
-          pid: args.pid === undefined || args.pid === null ? undefined : args.pid
-        });
-        return {
-          runner: adopted.runner,
-          adopted: adopted.adopted === true,
-          reason: adopted.reason,
-          warning: typeof adopted.warning === "string" ? adopted.warning : "",
-          runners: runner.list(projectPath)
-        };
-      }
-      if (args.action === "log") {
-        const commandId = typeof args.commandId === "string" ? args.commandId.trim() : "";
-        if (commandId === "") throw new Error("log 需要 commandId");
-        return runner.readLog(commandId, projectPath, args.maxBytes);
-      }
-      throw new Error("未知 action：" + String(args.action));
+      const failures = settled.filter(item => item.status !== "running" && !pending.includes(item))
+        .map(({ commandId, title, status, error }) => ({ commandId, title, status, error }));
+      return { ok: !pending.length && !failures.length, queued: ids, runners, failures,
+        pending: pending.map(item => item.commandId), timedOut: pending.length > 0 };
     }
   }));
 }
@@ -821,9 +588,9 @@ export function apply(ctx) {
     void ready;
     runner.shutdown();
   }, "dsh-runner: project runner state flush");
-  registerConfigTool(ctx, logger);
-  registerRunTool(ctx, runner, logger);
+  registerConfigTool(ctx, runner);
+  registerRunTool(ctx, runner);
   ctx.inject(["connection"], (connectionCtx) => {
-    registerRpc(connectionCtx, runner, logger);
+    registerRpc(connectionCtx, runner);
   });
 }
