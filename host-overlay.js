@@ -4,12 +4,21 @@ import { access, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises
 import net from 'node:net';
 import path from 'node:path';
 
-export const OVERLAY_STATE_VERSION = 1;
+export const OVERLAY_STATE_VERSION = 2;
 const ACTIONS = new Set(['start', 'stop', 'restart', 'release']);
 const HANDSHAKE_TIMEOUT_MS = 5000;
 
 function defaultState() {
-  return { version: OVERLAY_STATE_VERSION, enabled: false, selectedProjectPath: '' };
+  return { version: OVERLAY_STATE_VERSION, enabled: false, selectedProjectPath: '', windowPosition: null };
+}
+
+function normalizePosition(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'object' || !Number.isFinite(value.x) || !Number.isFinite(value.y) ||
+      Math.abs(value.x) > 1000000 || Math.abs(value.y) > 1000000) {
+    throw new Error('桌面悬浮栏位置无效');
+  }
+  return { x: Math.round(value.x), y: Math.round(value.y) };
 }
 
 async function readState(file) {
@@ -22,10 +31,17 @@ async function readState(file) {
   let value;
   try { value = JSON.parse(text); }
   catch { throw new Error('桌面悬浮栏状态文件不是合法 JSON，请修正或移除：' + file); }
+  if (value?.version === 1 && typeof value.enabled === 'boolean' && typeof value.selectedProjectPath === 'string') {
+    // Version 1 only persisted the switch and selected project.
+    return { ...defaultState(), enabled: value.enabled, selectedProjectPath: value.selectedProjectPath };
+  }
   if (value?.version !== OVERLAY_STATE_VERSION || typeof value.enabled !== 'boolean' || typeof value.selectedProjectPath !== 'string') {
     throw new Error('桌面悬浮栏状态文件格式无效：' + file);
   }
-  return value;
+  let windowPosition;
+  try { windowPosition = normalizePosition(value.windowPosition); }
+  catch { throw new Error('桌面悬浮栏状态文件格式无效：' + file); }
+  return { version: OVERLAY_STATE_VERSION, enabled: value.enabled, selectedProjectPath: value.selectedProjectPath, windowPosition };
 }
 
 function reply(socket, value) {
@@ -250,7 +266,7 @@ export class OverlayController {
           }).catch(error => this.report('保存悬浮栏所选项目失败', error));
         }
         reply(socket, { ...snapshot, type: 'snapshot', enabled: true,
-          selectedProjectPath: canonical || snapshot.selectedProjectPath });
+          selectedProjectPath: canonical || snapshot.selectedProjectPath, windowPosition: this.state.windowPosition });
       });
       this.snapshotTail = task.then(() => undefined, () => undefined);
       await task;
@@ -272,6 +288,20 @@ export class OverlayController {
     if (message?.type === 'selectProject') {
       if (typeof message.projectPath !== 'string' || message.projectPath.trim() === '' || message.projectPath.length > 4096) throw new Error('项目路径无效');
       await this.selectProject(message.projectPath);
+      reply(socket, { type: 'result', requestId: message.requestId, ok: true });
+      return;
+    }
+    if (message?.type === 'windowMoved') {
+      if (!this.active || !this.state.enabled) throw new Error('桌面悬浮栏未启用');
+      let position;
+      try { position = normalizePosition({ x: message.x, y: message.y }); }
+      catch { throw new Error('悬浮栏位置参数无效'); }
+      if (position === null) throw new Error('悬浮栏位置参数无效');
+      await this.enqueue(async () => {
+        if (this.closed) throw new Error('插件已停止');
+        this.state.windowPosition = position;
+        await this.writeState();
+      });
       reply(socket, { type: 'result', requestId: message.requestId, ok: true });
       return;
     }

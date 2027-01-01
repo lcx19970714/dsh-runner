@@ -119,6 +119,13 @@ test('开关持久化、快照和动作经命名管道交由 Host 执行', async
   assert.equal(snapshot.selectedProjectPath, 'C:/app');
   assert.equal((await socket.send({type:'selectProject', requestId:'s', projectPath:'C:/other'})).ok, true);
   assert.equal((await socket.send({type:'snapshot'})).selectedProjectPath, 'C:/other');
+  const moved = await socket.send({ type: 'windowMoved', requestId: 'move', x: 320.6, y: 148.2 });
+  assert.equal(moved.ok, true);
+  assert.deepEqual(JSON.parse(await readFile(path.join(dir, 'overlay-state.json'), 'utf8')).windowPosition, { x: 321, y: 148 });
+  assert.deepEqual((await socket.send({ type: 'snapshot' })).windowPosition, { x: 321, y: 148 });
+  const invalidPosition = await socket.send({ type: 'windowMoved', requestId: 'bad-move', x: 'elsewhere', y: 0 });
+  assert.equal(invalidPosition.ok, false);
+  assert.deepEqual(JSON.parse(await readFile(path.join(dir, 'overlay-state.json'), 'utf8')).windowPosition, { x: 321, y: 148 });
   assert.equal((await socket.send({type:'action', requestId:'r', action:'start', projectPath:'C:/app', commandId:'a'})).ok, true);
   assert.deepEqual(calls, [{action:'start', payload:{projectPath:'C:/app', commandId:'a'}}]);
   const invalid = await socket.send({type:'action', requestId:'bad', action:'shell', projectPath:'C:/app', commandId:'a'});
@@ -150,6 +157,18 @@ test('上次选择的项目失效时回退到有效项目并记录', async t => 
   assert.equal(snapshot.selectedProjectPath, 'C:/current');
   assert.equal(c.status().selectedProjectPath, 'C:/current');
   assert.equal(JSON.parse(await readFile(path.join(dir, 'overlay-state.json'), 'utf8')).selectedProjectPath, 'C:/current');
+});
+
+test('版本 1 的状态保留原选择并迁移到版本 2，位置默认为空', async t => {
+  const { controller: c, dir } = await fixture(t);
+  const file = path.join(dir, 'overlay-state.json');
+  await writeFile(file, JSON.stringify({ version: 1, enabled: false, selectedProjectPath: 'C:/legacy' }));
+  const restored = await c.init();
+  assert.equal(restored.enabled, false);
+  assert.equal(restored.selectedProjectPath, 'C:/legacy');
+  await c.selectProject('C:/next');
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(saved, { version: 2, enabled: false, selectedProjectPath: 'C:/next', windowPosition: null });
 });
 
 test('悬浮栏自行关闭；连接断开或助手异常退出时可再次开启', async t => {
