@@ -21,7 +21,10 @@ export function createApplication({ react, portal, rpc, contextMenus, selectPane
   const preferences = createPreferences(rpc);
   const navigation = createNavigation(selectPanel);
   const logs = createLogStreams(rpc, visibility, clock);
-  const overlay = createOverlayStore(rpc, clock);
+  const overlay = createOverlayStore(rpc, clock, target => {
+    try { navigation.request(target); }
+    catch (error) { report(error); }
+  });
   const runnerStore = createRunnerStore(rpc, visibility, clock, revision => {
     if (revision !== config.revision) config.load().catch(report);
   });

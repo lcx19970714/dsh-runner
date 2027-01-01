@@ -48,6 +48,7 @@ const RPC_ENDPOINTS = [
   "overlay/status",
   "overlay/set-enabled",
   "overlay/select-project",
+  "overlay/next-navigation",
   "project/status",
   "project/start",
   "project/stop",
@@ -248,6 +249,11 @@ async function dispatch(runner, overlay, endpoint, payload) {
   }
   if (endpoint === "overlay/select-project") {
     return overlay.selectProject(data.projectPath);
+  }
+  if (endpoint === "overlay/next-navigation") {
+    const since = data.since === undefined ? null : data.since;
+    if (since !== null && (!Number.isInteger(since) || since < 0)) throw new RpcError("bad-request", "overlay/next-navigation 的 since 必须是非负整数或 null");
+    return overlay.waitForNavigation(since);
   }
   if (endpoint === "ui/update") {
     const current = await loadUiState(UI_STATE_PATH);

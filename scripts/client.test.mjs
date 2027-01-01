@@ -189,3 +189,35 @@ test('只有带悬浮命令的当前项目才触发跟随，未配置项目保�
   assert.equal(overlayProjectAvailable(groups, 'C:/app/'), true);
   assert.equal(overlayProjectAvailable(groups, 'C:/unconfigured'), false);
 });
+
+test('悬浮栏定位事件通过长轮询传给界面，游标递增且不会重复导航', async () => {
+  const waits = [], events = [];
+  const flush = async () => { for (let i = 0; i < 10; i += 1) await Promise.resolve(); };
+  const store = createOverlayStore(async (endpoint, payload) => {
+    if (endpoint === 'overlay/status') return { enabled: true, active: true, error: null, selectedProjectPath: 'C:/app' };
+    if (endpoint === 'overlay/next-navigation') return new Promise(resolve => waits.push({ payload, resolve }));
+    throw new Error('unexpected endpoint ' + endpoint);
+  }, { setTimeout: () => 1, clearTimeout() {} }, event => events.push(event));
+  await store.load();
+  const unsubscribe = store.subscribe(() => {});
+  await flush();
+  assert.equal(waits.length, 1);
+  const baseline = waits.shift();
+  assert.deepEqual(baseline.payload, { since: null });
+  baseline.resolve({ revision: 4, event: null, active: true });
+  await flush();
+  assert.equal(waits.length, 1);
+  const eventWait = waits.shift();
+  assert.deepEqual(eventWait.payload, { since: 4 });
+  const target = { projectPath: 'C:/app', commandId: 'dev' };
+  eventWait.resolve({ revision: 5, event: target, active: true });
+  await flush();
+  assert.deepEqual(events, [target]);
+  assert.equal(waits.length, 1);
+  const nextWait = waits.shift();
+  assert.deepEqual(nextWait.payload, { since: 5 });
+  nextWait.resolve({ revision: 5, event: null, active: true });
+  await flush();
+  assert.deepEqual(events, [target], '同一事件不能重复触发导航');
+  unsubscribe();
+});

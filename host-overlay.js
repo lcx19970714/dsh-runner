@@ -7,6 +7,7 @@ import path from 'node:path';
 export const OVERLAY_STATE_VERSION = 2;
 const ACTIONS = new Set(['start', 'stop', 'restart', 'release']);
 const HANDSHAKE_TIMEOUT_MS = 5000;
+const NAVIGATION_WAIT_MS = 15000;
 
 function defaultState() {
   return { version: OVERLAY_STATE_VERSION, enabled: false, selectedProjectPath: '', windowPosition: null };
@@ -77,6 +78,9 @@ export class OverlayController {
     this.expectedExit = false;
     this.ready = null;
     this.handshake = null;
+    this.navigationRevision = 0;
+    this.navigationEvent = null;
+    this.navigationWaiters = new Set();
   }
 
   status() {
@@ -87,6 +91,54 @@ export class OverlayController {
   async currentStatus() {
     if (this.ready) await this.ready;
     return this.status();
+  }
+
+  navigationView() {
+    return {
+      revision: this.navigationRevision,
+      event: this.navigationEvent ? { ...this.navigationEvent } : null,
+      active: Boolean(this.active && this.state.enabled && !this.closed)
+    };
+  }
+
+  finishNavigationWait(waiter, result) {
+    clearTimeout(waiter.timer);
+    if (!this.navigationWaiters.delete(waiter)) return;
+    waiter.resolve(result);
+  }
+
+  wakeNavigationWaiters() {
+    for (const waiter of [...this.navigationWaiters]) {
+      this.finishNavigationWait(waiter, { revision: this.navigationRevision, event: null, active: false });
+    }
+  }
+
+  publishNavigation(target) {
+    this.navigationRevision += 1;
+    this.navigationEvent = { projectPath: target.projectPath, commandId: target.commandId };
+    const result = this.navigationView();
+    for (const waiter of [...this.navigationWaiters]) this.finishNavigationWait(waiter, result);
+  }
+
+  // null establishes a fresh cursor; pending waits wake on navigate, disable,
+  // helper exit or timeout so no request outlives the overlay.
+  waitForNavigation(since) {
+    if (since === null || since === undefined) {
+      return Promise.resolve({ revision: this.navigationRevision, event: null, active: Boolean(this.active && this.state.enabled && !this.closed) });
+    }
+    if (!Number.isInteger(since) || since < 0) return Promise.reject(new Error('导航游标无效'));
+    const current = this.navigationRevision;
+    if (!this.active || !this.state.enabled || this.closed || since > current) {
+      return Promise.resolve({ revision: current, event: null, active: Boolean(this.active && this.state.enabled && !this.closed) });
+    }
+    if (current > since) return Promise.resolve(this.navigationView());
+    return new Promise(resolve => {
+      const waiter = { resolve, timer: null };
+      waiter.timer = setTimeout(() => this.finishNavigationWait(waiter, {
+        revision: this.navigationRevision, event: null, active: Boolean(this.active && this.state.enabled && !this.closed)
+      }), NAVIGATION_WAIT_MS);
+      this.navigationWaiters.add(waiter);
+    });
   }
 
   async writeState() {
@@ -167,6 +219,7 @@ export class OverlayController {
     const wasStarting = this.handshake !== null;
     this.child = null;
     this.active = false;
+    this.wakeNavigationWaiters();
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
     void this.server?.close();
@@ -185,6 +238,7 @@ export class OverlayController {
   async stopHelper() {
     this.expectedExit = true;
     this.active = false;
+    this.wakeNavigationWaiters();
     if (this.handshake) {
       const pending = this.handshake;
       this.handshake = null;
@@ -305,6 +359,16 @@ export class OverlayController {
       reply(socket, { type: 'result', requestId: message.requestId, ok: true });
       return;
     }
+    if (message?.type === 'navigate') {
+      if (!this.active || !this.state.enabled) throw new Error('桌面悬浮栏未启用');
+      if (typeof message.projectPath !== 'string' || message.projectPath.trim() === '' || message.projectPath.length > 4096 ||
+          typeof message.commandId !== 'string' || message.commandId.trim() === '' || message.commandId.length > 512) {
+        throw new Error('悬浮栏定位参数无效');
+      }
+      this.publishNavigation({ projectPath: message.projectPath, commandId: message.commandId });
+      reply(socket, { type: 'result', requestId: message.requestId, ok: true });
+      return;
+    }
     if (message?.type === 'disable') {
       await this.enqueue(async () => {
         this.state.enabled = false;
@@ -327,6 +391,7 @@ export class OverlayController {
       if (!enabled) {
         this.state.enabled = false;
         this.error = null;
+        this.wakeNavigationWaiters();
         await this.writeState();
         await this.stopHelper();
         return this.status();

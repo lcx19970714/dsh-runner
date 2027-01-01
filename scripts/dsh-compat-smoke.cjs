@@ -200,6 +200,14 @@ async function main() {
     assert.equal(envelope.result.ok, true);
     assert.deepEqual(envelope.result.value.config.commands, []);
     assert.notEqual(runStatus.configRevision, envelope.result.value.revision, 'AI 删除需改变面板读取的配置版本');
+    const navigationBaseline = await connection.createSharedFetchHandler('/api').fetch(new Request('http://127.0.0.1/api/dsh-runner/overlay/next-navigation', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId: 'compat-nav', method: 'dsh-runner/overlay/next-navigation', payload: { since: null } })
+    }), connection.browserPeer);
+    const navigationEnvelope = await navigationBaseline.json();
+    assert.equal(navigationEnvelope.result.ok, true);
+    assert.deepEqual(navigationEnvelope.result.value, { revision: 0, event: null, active: false });
     const latest = await callTool('dsh_runner_run', {action:'status',projectPath: tempHome});
     assert.equal(latest.configRevision, envelope.result.value.revision);
     const stale = await connection.createSharedFetchHandler('/api').fetch(new Request('http://127.0.0.1/api/dsh-runner/project/startAll', {

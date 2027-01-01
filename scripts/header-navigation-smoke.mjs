@@ -12,7 +12,7 @@ function nodes(tree, predicate, result = []) {
   return result;
 }
 const css = (tree, name) => nodes(tree, n => n.props.className === name);
-async function harness({ failPanel = false, current = A, commands, runners = [], logs, failOverlay = false } = {}) {
+async function harness({ failPanel = false, current = A, commands, runners = [], logs, failOverlay = false, overlayNext } = {}) {
   commands ||= [{ id: 'one', title: 'One', command: 'echo one', scope: 'project', projectRoot: A, enabled: true, ports: [] },
     { id: 'two', title: 'Two', command: 'echo two', scope: 'project', projectRoot: A, enabled: true, ports: [] },
     { id: 'global', title: 'Global', command: 'echo global', scope: 'global', enabled: true, ports: [] }];
@@ -44,6 +44,7 @@ async function harness({ failPanel = false, current = A, commands, runners = [],
       overlay = { ...overlay, selectedProjectPath: payload.projectPath };
       return { ok: true, value: clone(overlay) };
     }
+    if (endpoint === 'overlay/next-navigation') return { ok: true, value: await overlayNext(payload) };
     if (logs && endpoint.startsWith('project/log')) return { ok: true, value: await logs(endpoint, payload) };
     return { ok: true, value: endpoint === 'config/get' ? { config: clone(config) }
       : endpoint.startsWith('ui/') ? { uiState: clone(ui) }
@@ -95,6 +96,30 @@ async function harness({ failPanel = false, current = A, commands, runners = [],
   return { api, calls, panels, mount, render, refs, timers, document, flush, ui: () => ui, dispose() { instances.forEach(s => s.cleanup.forEach(fn => fn())); } };
 }
 const completed = [];
+{
+  const waits = [];
+  const h = await harness({ overlayNext: payload => new Promise(resolve => waits.push({ payload, resolve })) });
+  await h.api.overlay.setEnabled(true, A);
+  const stop = h.api.overlay.subscribe(() => {});
+  await h.flush();
+  assert.equal(waits.length, 1);
+  const baseline = waits.shift();
+  assert.deepEqual(baseline.payload, { since: null });
+  baseline.resolve({ revision: 0, event: null, active: true });
+  await h.flush();
+  assert.equal(waits.length, 1);
+  const event = waits.shift();
+  assert.deepEqual(event.payload, { since: 0 });
+  const target = { projectPath: B, commandId: 'two' };
+  event.resolve({ revision: 1, event: target, active: true });
+  await h.flush();
+  assert.deepEqual(h.api.pending(), target);
+  assert.deepEqual(h.panels, ['dsh-runner']);
+  assert.equal(h.calls.filter(call => call.endpoint === 'project/start').length, 0, '定位不是启动操作');
+  stop();
+  h.dispose();
+  completed.push('overlay double-click navigation event selects panel and exact command without starting it');
+}
 {
   const pending = [], a = [], b = [], errors = [];
   const h = await harness({ logs: () => { const event = Promise.withResolvers(); pending.push(event); return event.promise; } });

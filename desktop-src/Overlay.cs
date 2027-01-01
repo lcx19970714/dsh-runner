@@ -530,6 +530,17 @@ namespace DshRunnerOverlay
             var row = new Border { CornerRadius = new CornerRadius(11), Padding = new Thickness(9, 6, 5, 6), Margin = new Thickness(0, 1, 0, 1), Background = Brushes.Transparent };
             row.MouseEnter += delegate { row.Background = Brush(palette.hover); };
             row.MouseLeave += delegate { row.Background = Brushes.Transparent; };
+            row.Cursor = Cursors.Hand;
+            ToolTipService.SetToolTip(row, "双击打开运行面板查看「" + (item.title ?? item.commandId) + "」的运行日志");
+            row.MouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs args) {
+                DependencyObject source = args.OriginalSource as DependencyObject;
+                if (source != null && IsInsideButton(source)) return;
+                if (args.ChangedButton == MouseButton.Left && args.ClickCount == 2)
+                {
+                    SendNavigate(item);
+                    args.Handled = true;
+                }
+            };
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(17) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -540,7 +551,7 @@ namespace DshRunnerOverlay
             grid.Children.Add(dot);
             var text = new StackPanel { Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
             var name = new TextBlock { Text = item.title ?? item.commandId, Foreground = Brush(palette.text), FontSize = 11.8, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap, MaxHeight = 34, LineHeight = 16.5, LineStackingStrategy = LineStackingStrategy.BlockLineHeight };
-            ToolTipService.SetToolTip(name, item.title ?? "");
+            ToolTipService.SetToolTip(name, (item.title ?? "") + "\n双击打开运行面板查看日志");
             text.Children.Add(name);
             if (item.ports != null && item.ports.Count > 0) text.Children.Add(new TextBlock { Text = string.Join("  ", item.ports.ConvertAll(p => ":" + p.ToString(CultureInfo.InvariantCulture)).ToArray()), Foreground = Brush(palette.tertiary), FontSize = 9.8, Margin = new Thickness(0, 1, 0, 0) });
             string rowError = itemErrors.ContainsKey(rowKey) ? itemErrors[rowKey] : (item.error != null ? item.error.message : "");
@@ -556,6 +567,16 @@ namespace DshRunnerOverlay
             if (!canStart && !canStop && !canRestart) actions.Children.Add(new Border { Width = 28, Height = 28 });
             Grid.SetColumn(actions, 3); grid.Children.Add(actions);
             row.Child = grid; return row;
+        }
+
+        private static bool IsInsideButton(DependencyObject source)
+        {
+            while (source != null)
+            {
+                if (source is Button) return true;
+                source = source is Visual ? VisualTreeHelper.GetParent(source) : LogicalTreeHelper.GetParent(source);
+            }
+            return false;
         }
 
         private void RenderPicker()
@@ -822,6 +843,26 @@ namespace DshRunnerOverlay
             }
         }
 
+        internal void SendNavigate(Item item)
+        {
+            if (closing || string.IsNullOrEmpty(item.projectPath) || string.IsNullOrEmpty(item.commandId)) return;
+            if (writer == null)
+            {
+                errorText = "无法连接 DSH，请确认 DSH 仍在运行。";
+                Render();
+                return;
+            }
+            string requestId = Guid.NewGuid().ToString("N");
+            pendingRequests[requestId] = "__navigate__";
+            try { SendLine(new Dictionary<string, object> { { "type", "navigate" }, { "requestId", requestId }, { "projectPath", item.projectPath }, { "commandId", item.commandId } }); }
+            catch
+            {
+                pendingRequests.Remove(requestId);
+                errorText = "无法连接 DSH，请确认 DSH 仍在运行。";
+                Render();
+            }
+        }
+
         private void CloseOverlay()
         {
             if (closing) return;
@@ -955,6 +996,16 @@ namespace DshRunnerOverlay
             string key;
             if (!pendingRequests.TryGetValue(requestId, out key)) return;
             pendingRequests.Remove(requestId);
+            if (key == "__navigate__")
+            {
+                if (!ok)
+                {
+                    errorText = string.IsNullOrEmpty(error) ? "无法定位到运行面板，请稍后重试。" : error;
+                    Render();
+                }
+                else { picker = false; SetExpanded(false); }
+                return;
+            }
             if (key == "__select__")
             {
                 if (requestId != pendingSelectRequestId) return;

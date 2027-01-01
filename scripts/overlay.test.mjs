@@ -171,6 +171,27 @@ test('版本 1 的状态保留原选择并迁移到版本 2，位置默认为空
   assert.deepEqual(saved, { version: 2, enabled: false, selectedProjectPath: 'C:/next', windowPosition: null });
 });
 
+test('悬浮栏双击命令发布定位事件，关闭时唤醒等待且非法目标不生效', async t => {
+  const { controller: c, spawnArgs } = await fixture(t);
+  const first = c.setEnabled(true, 'C:/app');
+  const socket = await authenticate(c, spawnArgs);
+  t.after(() => socket.close());
+  await first;
+  const baseline = await c.waitForNavigation(null);
+  assert.deepEqual(baseline, { revision: 0, event: null, active: true });
+  const target = { projectPath: 'C:/app', commandId: 'a' };
+  const waiting = c.waitForNavigation(baseline.revision);
+  const navigated = await socket.send({ type: 'navigate', requestId: 'nav', ...target });
+  assert.equal(navigated.ok, true);
+  assert.deepEqual(await waiting, { revision: 1, event: target, active: true });
+  const invalid = await socket.send({ type: 'navigate', requestId: 'bad-nav', projectPath: '', commandId: 'a' });
+  assert.equal(invalid.ok, false);
+  assert.equal((await c.waitForNavigation(null)).revision, 1);
+  const closing = c.waitForNavigation(1);
+  await c.setEnabled(false);
+  assert.deepEqual(await closing, { revision: 1, event: null, active: false });
+});
+
 test('悬浮栏自行关闭；连接断开或助手异常退出时可再次开启', async t => {
   const {controller: c, children, reports, spawnArgs} = await fixture(t);
   const first = c.setEnabled(true, 'C:/app');
