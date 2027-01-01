@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.31.1（2027-01-01）
+
+- 修复其他电脑安装 0.31.0 后启动失败：Host 的 `overlay-model.js` 依赖 `src/client/panel-model.js`，而发布白名单只包含构建产物 `client.js` 与根目录运行文件，安装包缺少 `panel-model.js` 及其依赖 `commands.js`，导致 `ERR_MODULE_NOT_FOUND`。
+- 发布包显式包含 `src/client/commands.js` 与 `src/client/panel-model.js`；新增 `scripts/package-check.mjs`，在预打包和完整回归时递归检查所有随包运行模块的相对导入闭包，缺少任一文件即阻止发布。
+- 原生悬浮栏行为与 0.31.0 相同；已安装 0.31.0 的设备或其他电脑请升级到 0.31.1。版本 2 配置与运行数据无需迁移。
+
 ## 0.31.0（2027-01-01）
 
 - 标题栏增加「桌面悬浮」开关。打开后，由 Host 启动独立的原生 Windows 悬浮栏，最小化或切换到其他应用后仍可运行、停止、重启项目服务；关闭开关、退出 DSH 或卸载插件时移除悬浮栏，不停止业务服务。
