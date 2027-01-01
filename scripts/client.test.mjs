@@ -6,8 +6,10 @@ import { createConfigStore } from '../src/client/config-store.js';
 import { panelModel } from '../src/client/panel-model.js';
 import { headerModel } from '../src/client/header-model.js';
 import { createRpc } from '../src/client/transport.js';
-import { batchTargets } from '../project-scope.js';
+import { batchTargets, normalizeProjectPath } from '../project-scope.js';
 import { headerActionsFor } from '../src/client/commands.js';
+import { createOverlayStore } from '../src/client/overlay-store.js';
+import { overlayProjectAvailable } from '../src/client/header-model.js';
 
 const root = 'C:/app';
 const config = { commands: ['api', 'db', 'worker', 'ui'].map(id => ({id, title: id, projectRoot: root, scope: 'project', enabled:true, ports: []})) };
@@ -140,4 +142,50 @@ test('迟到的偏好读取不能覆盖新选择', async () => {
 test('RPC 结构化错误保留错误码和详情', async () => {
   const rpc = createRpc({rpc:{call: async () => ({ok:false,error:{code:'busy',message:'处理中',details:{id:'api'}}})}});
   await assert.rejects(rpc('project/start'), {code:'busy',details:{id:'api'}});
+});
+
+test('桌面悬浮开关状态独立同步，启动失败给出原因且不会误报开启', async () => {
+  let native = { enabled: false, active: false, error: null, selectedProjectPath: '' };
+  const store = createOverlayStore(async (endpoint, payload) => {
+    if (endpoint === 'overlay/status') return { ...native };
+    if (payload.enabled) native = { enabled: false, active: false, error: '找不到悬浮助手', selectedProjectPath: '' };
+    else native = { enabled: false, active: false, error: null, selectedProjectPath: '' };
+    return { ...native };
+  }, { setTimeout: () => 1, clearTimeout() {} });
+  assert.equal((await store.load()).loading, false);
+  await assert.rejects(store.setEnabled(true, root), /找不到悬浮助手/);
+  assert.equal(store.snapshot().active, false);
+  assert.equal(store.snapshot().loading, false);
+  assert.match(store.snapshot().error, /找不到悬浮助手/);
+  let selected = '';
+  const following = createOverlayStore(async (endpoint, payload) => {
+    if (endpoint === 'overlay/select-project') { selected = payload.projectPath; return { ...native, selectedProjectPath: selected }; }
+    return { ...native };
+  }, { setTimeout: () => 1, clearTimeout() {} });
+  await following.selectProject(root);
+  assert.equal(selected, root);
+  assert.equal(following.snapshot().selectedProjectPath, root);
+});
+
+test('迟到的悬浮状态轮询不覆盖已经提交的项目选择', async () => {
+  let resolveStatus, resolveSelect;
+  const store = createOverlayStore((endpoint, payload) => new Promise(resolve => {
+    if (endpoint === 'overlay/status') resolveStatus = () => resolve({ enabled: true, active: true, error: null, selectedProjectPath: 'C:/old' });
+    if (endpoint === 'overlay/select-project') resolveSelect = () => resolve({ enabled: true, active: true, error: null, selectedProjectPath: payload.projectPath });
+  }), { setTimeout: () => 1, clearTimeout() {} });
+  const polling = store.load();
+  const choosing = store.selectProject('C:/new');
+  assert.equal((await store.load()).loading, true, '选择提交期间不发起新的状态读取');
+  resolveStatus();
+  await polling;
+  assert.equal(store.snapshot().selectedProjectPath, '', '旧轮询结果不能写入新选择');
+  resolveSelect();
+  await choosing;
+  assert.equal(store.snapshot().selectedProjectPath, 'C:/new');
+});
+
+test('只有带悬浮命令的当前项目才触发跟随，未配置项目保留上次选择', () => {
+  const groups = [{ key: normalizeProjectPath('C:/app') }];
+  assert.equal(overlayProjectAvailable(groups, 'C:/app/'), true);
+  assert.equal(overlayProjectAvailable(groups, 'C:/unconfigured'), false);
 });

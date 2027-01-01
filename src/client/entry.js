@@ -26,6 +26,7 @@ window.__ModuleLoader__.load({
       }, 'dsh-runner stylesheet');
       app.preferences.refresh().catch(report);
       app.config.load().catch(report);
+      void app.overlay.load();
       function register(name, options, component) {
         ctx.slots.inject(name, () => ctx.slots.register({name, ...options}, component));
       }

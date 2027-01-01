@@ -10,6 +10,7 @@
 // 单一事实来源：配置、进程状态、日志都在 Host；Client 只通过 RPC 读写。
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { RpcId, clientRequestSchema } from "@deepseek-ai/dsh-client-connection";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { ConfigError } from './host-config.js';
@@ -18,6 +19,8 @@ import { LogRequestError } from "./host-log-store.js";
 import { ProjectRunnerService, RunnerError } from './host-runner.js';
 import { batchTargets, commandMatchesProject, isActiveStatus } from './project-scope.js';
 import { loadUiState, saveUiState } from "./host-ui-state.js";
+import { OverlayController } from "./host-overlay.js";
+import { createOverlaySource } from "./overlay-model.js";
 
 export const name = "dsh-runner";
 // tools：注册 AI Tool；connection 在 apply 里按需注入（浏览器 RPC 需要）。
@@ -28,6 +31,8 @@ export const CONFIG_PATH = path.join(os.homedir(), ".dsh", "dsh-runner", "comman
 const configStore = new ConfigStore(CONFIG_PATH);
 /** 面板 UI 偏好（项目分组的折叠状态）固定与 commands.json 同目录。 */
 export const UI_STATE_PATH = path.join(path.dirname(CONFIG_PATH), "ui-state.json");
+export const OVERLAY_STATE_PATH = path.join(path.dirname(CONFIG_PATH), "overlay-state.json");
+const OVERLAY_EXECUTABLE = fileURLToPath(new URL("./desktop/dsh-runner-overlay.exe", import.meta.url));
 
 const RPC_CHANNEL = "/api";
 const RPC_NAMESPACE = "dsh-runner";
@@ -40,6 +45,9 @@ const RPC_ENDPOINTS = [
   "config/ui",
   "ui/get",
   "ui/update",
+  "overlay/status",
+  "overlay/set-enabled",
+  "overlay/select-project",
   "project/status",
   "project/start",
   "project/stop",
@@ -216,7 +224,7 @@ async function changeConfig(runner, action, data, workspace) {
 
 
 /** RPC 仅负责路由及请求格式。 */
-async function dispatch(runner, endpoint, payload) {
+async function dispatch(runner, overlay, endpoint, payload) {
   const data = payload === undefined || payload === null ? {} : payload;
   if (!isPlainObject(data)) throw new RpcError("bad-request", endpoint + " 需要对象参数");
 
@@ -232,6 +240,14 @@ async function dispatch(runner, endpoint, payload) {
 
   if (endpoint === "ui/get") {
     return { uiState: await loadUiState(UI_STATE_PATH) };
+  }
+  if (endpoint === "overlay/status") return overlay.currentStatus();
+  if (endpoint === "overlay/set-enabled") {
+    if (typeof data.enabled !== "boolean") throw new RpcError("bad-request", "overlay/set-enabled 需要 enabled 布尔值");
+    return overlay.setEnabled(data.enabled, optionalProjectPath(data, "overlay/set-enabled"));
+  }
+  if (endpoint === "overlay/select-project") {
+    return overlay.selectProject(data.projectPath);
   }
   if (endpoint === "ui/update") {
     const current = await loadUiState(UI_STATE_PATH);
@@ -384,7 +400,7 @@ function respond(rpcId, result) {
 }
 
 /** 注册浏览器 RPC 路由（POST /api/dsh-runner/<endpoint>）。 */
-function registerRpc(ctx, runner) {
+function registerRpc(ctx, runner, overlay) {
   for (const endpoint of RPC_ENDPOINTS) {
     const routePath = RPC_CHANNEL + "/" + RPC_NAMESPACE + "/" + endpoint;
     const method = RPC_NAMESPACE + "/" + endpoint;
@@ -408,7 +424,7 @@ function registerRpc(ctx, runner) {
           }
           let result;
           try {
-            result = ok(await dispatch(runner, endpoint, message.payload));
+            result = ok(await dispatch(runner, overlay, endpoint, message.payload));
           } catch (error) {
             const rpcError = toRpcError(error);
             result = fail(rpcError.code, rpcError.message, rpcError.details);
@@ -579,18 +595,29 @@ function registerRunTool(ctx, runner) {
 export function apply(ctx) {
   const logger = ctx !== undefined && ctx !== null ? ctx.logger : undefined;
   const runner = new ProjectRunnerService({ logger: logger });
+  const readOverlaySnapshot = createOverlaySource({ configStore, runner });
+  const overlay = new OverlayController({
+    statePath: OVERLAY_STATE_PATH,
+    executable: OVERLAY_EXECUTABLE,
+    snapshot: readOverlaySnapshot,
+    perform: (action, payload) => runProjectAction(runner, action, payload),
+    report: (message, error) => reportHostError(logger, message, error)
+  });
   // 启动对账：接管上次 Host 留下的运行中进程（pid + 命令行标记双重校验）。
   const ready = runner.init().catch((error) => {
     reportHostError(logger, "启动对账失败", error);
   });
+  const overlayReady = overlay.init();
   ctx.effect(() => () => {
     // 只落盘，不杀进程：项目级后台任务不因插件卸载/重载而中断。
     void ready;
+    void overlayReady;
+    void overlay.dispose();
     runner.shutdown();
   }, "dsh-runner: project runner state flush");
   registerConfigTool(ctx, runner);
   registerRunTool(ctx, runner);
   ctx.inject(["connection"], (connectionCtx) => {
-    registerRpc(connectionCtx, runner);
+    registerRpc(connectionCtx, runner, overlay);
   });
 }

@@ -3,7 +3,7 @@ import { headerActionsFor } from './commands.js';
 import { HEADER_LOG_POLL_MS, HEADER_LOG_MAX_CHARS } from './constants.js';
 import { stripAnsi, runnerStatusText, formatBytes } from './format.js';
 import { messageOf } from './messages.js';
-import { headerModel } from './header-model.js';
+import { headerModel, overlayProjectAvailable } from './header-model.js';
 import { headerMenuPlacement } from './menu-placement.js';
 import { projectColorOf } from './project-style.js';
 
@@ -56,9 +56,10 @@ function matchingGroups(groups, query) {
   });
 }
 
-export function createRunnerHeaderStatus({ useConfig, loadConfig, openPanel, react, logs, runnerStore, report, h, limobIcon, navigation, ResultAction, preferences, portal }) {
+export function createRunnerHeaderStatus({ useConfig, useOverlay, overlay, loadConfig, openPanel, react, logs, runnerStore, report, h, limobIcon, navigation, ResultAction, preferences, portal }) {
   return function RunnerHeaderStatus(props) {
     const config = useConfig();
+    const desktop = useOverlay();
     const { projectPath } = useActiveSession(props);
     const [runners, setRunners] = react.useState([]);
     const [diagnoses, setDiagnoses] = react.useState([]);
@@ -77,8 +78,9 @@ export function createRunnerHeaderStatus({ useConfig, loadConfig, openPanel, rea
     const follow = react.useRef(true);
     const logRef = react.useRef(null);
     const previousProject = react.useRef(projectPath);
+    const desktopProject = react.useRef(projectPath);
     const { headerGroups, configById, allGroups } = headerModel(config, projectPath, runners, diagnoses);
-    const capacity = pos ? Math.max(0, Math.floor((pos.maxWidth - 116) / 184)) : 0;
+    const capacity = pos ? Math.max(0, Math.floor((pos.maxWidth - 246) / 184)) : 0;
     const directory = openKey === DIRECTORY;
     const quick = headerGroups.slice(0, capacity);
     // 最后一条服务停止后仍保留已打开的项目，直到用户关闭菜单。
@@ -114,6 +116,15 @@ export function createRunnerHeaderStatus({ useConfig, loadConfig, openPanel, rea
       refresh();
     }
     react.useEffect(() => runnerStore.subscribe(setRunners, setDiagnoses, report), []);
+    react.useEffect(() => {
+      const changed = desktopProject.current !== projectPath;
+      desktopProject.current = projectPath;
+      if (!changed || !projectPath || !(desktop.enabled && desktop.active)) return;
+      // Switching DSH to a project without any overlay command must not erase
+      // the last usable overlay project with a fallback to the first group.
+      if (!overlayProjectAvailable(allGroups, projectPath)) return;
+      overlay.selectProject(projectPath).catch(report);
+    }, [projectPath, desktop.enabled, desktop.active]);
     react.useEffect(() => {
       if (previousProject.current !== projectPath || !pos || (openKey && !directory && !active)) close();
       previousProject.current = projectPath;
@@ -168,6 +179,11 @@ export function createRunnerHeaderStatus({ useConfig, loadConfig, openPanel, rea
     function locate(item) {
       try { navigation.request(item); close(); }
       catch (cause) { setError({ key: item.key, message: messageOf(cause) }); }
+    }
+    async function toggleDesktop() {
+      close();
+      try { await overlay.setEnabled(!(desktop.enabled && desktop.active), projectPath); }
+      catch { /* overlay store owns the user-facing error */ }
     }
     function actionButton(item, action, icon, label) {
       return h('button', { type: 'button', className: 'dshRunnerHeaderBtn', 'data-action': action,
@@ -272,7 +288,18 @@ export function createRunnerHeaderStatus({ useConfig, loadConfig, openPanel, rea
       preview && renderPreview(),
       h('button', { type: 'button', className: 'dshRunnerHeaderOpen', 'data-action': 'open-panel',
         onClick: () => { openPanel(); close(); } }, '打开运行面板'));
+    const desktopOn = desktop.enabled && desktop.active;
+    const desktopToggle = h('button', { type: 'button', role: 'switch', className: 'dshRunnerDesktopToggle',
+      'data-action': 'desktop-overlay', 'aria-checked': desktopOn ? 'true' : 'false', 'aria-label': '桌面悬浮菜单',
+      'data-active': desktopOn ? 'true' : 'false', disabled: desktop.loading,
+      title: desktop.error || (desktopOn ? '关闭桌面悬浮菜单' : '开启桌面悬浮菜单，切换到其他窗口或最小化 DSH 后仍可使用'),
+      onClick: toggleDesktop },
+      h('span', { className: 'dshRunnerDesktopLabel' }, desktop.loading ? '连接中' : '桌面悬浮'),
+      h('span', { className: 'dshRunnerDesktopTrack', 'aria-hidden': 'true' }, h('span', { className: 'dshRunnerDesktopKnob' })));
+    const desktopError = desktop.error && h('div', { className: 'dshRunnerDesktopError', role: 'alert',
+      style: { top: pos.top + 24 + 'px', left: pos.left + 'px' } }, desktop.error);
     return h('div', { className: 'dshRunnerHeaderFloat', 'data-dsh-runner-header': '1',
-      style: { top: pos.top, left: pos.left, maxWidth: pos.maxWidth } }, quick.map(renderTrigger), renderTrigger(null), portal(menu));
+      style: { top: pos.top, left: pos.left, maxWidth: pos.maxWidth } }, quick.map(renderTrigger), renderTrigger(null),
+      desktopToggle, portal(menu), portal(desktopError));
   };
 }

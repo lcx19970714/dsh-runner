@@ -934,6 +934,26 @@
 .dshRunnerHeaderSummary[aria-expanded="true"] .dshRunnerHeaderSummaryCaret { transform: rotate(180deg); }
 .dshRunnerHeaderGroupWrap { position: relative; display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 178px; pointer-events: auto; }
 .dshRunnerHeaderGroupWrap[data-header-project="all-projects"] { flex: none; }
+.dshRunnerDesktopToggle {
+  flex: none; display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 8px 0 10px;
+  border: 1px solid color-mix(in srgb, var(--drr-text) 9%, transparent); border-radius: 999px;
+  background: color-mix(in srgb, var(--drr-text) 3%, var(--drr-surface)); color: var(--drr-text-2);
+  font: inherit; font-size: 11px; line-height: 1; white-space: nowrap; cursor: pointer;
+  pointer-events: auto; -webkit-app-region: no-drag;
+  transition: background-color .16s var(--drr-ease), border-color .16s var(--drr-ease), color .16s var(--drr-ease);
+}
+.dshRunnerDesktopToggle:hover:not([disabled]) { background: var(--drr-fill-1); color: var(--drr-text); border-color: color-mix(in srgb, var(--drr-text) 16%, transparent); }
+.dshRunnerDesktopToggle[aria-checked="true"] { color: var(--drr-text); border-color: color-mix(in srgb, var(--drr-brand) 24%, transparent); }
+.dshRunnerDesktopToggle[disabled] { cursor: default; opacity: .62; }
+.dshRunnerDesktopToggle:focus-visible { outline: 2px solid var(--drr-brand); outline-offset: 2px; }
+.dshRunnerDesktopTrack { position: relative; display: inline-flex; align-items: center; width: 24px; height: 14px; padding: 2px; border-radius: 999px; background: color-mix(in srgb, var(--drr-text) 18%, transparent); transition: background-color .18s var(--drr-ease); }
+.dshRunnerDesktopKnob { width: 10px; height: 10px; border-radius: 50%; background: var(--drr-surface); box-shadow: 0 1px 2px rgba(0, 0, 0, .18); transition: transform .18s cubic-bezier(.22, 1, .36, 1); }
+.dshRunnerDesktopToggle[aria-checked="true"] .dshRunnerDesktopTrack { background: var(--drr-brand); }
+.dshRunnerDesktopToggle[aria-checked="true"] .dshRunnerDesktopKnob { transform: translateX(10px); }
+.dshRunnerDesktopError { position: fixed; transform: translateX(-50%); z-index: 10002; max-width: min(380px, calc(100vw - 32px)); padding: 7px 11px; border: 1px solid color-mix(in srgb, var(--drr-error) 22%, transparent); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); box-shadow: var(--drr-shadow-pop); color: var(--drr-error-ink); font-family: inherit; font-size: 11px; line-height: 16px; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) {
+  .dshRunnerDesktopToggle, .dshRunnerDesktopTrack, .dshRunnerDesktopKnob { transition: none; }
+}
 .dshRunnerHeaderMenu {
   display: flex;
   flex-direction: column;

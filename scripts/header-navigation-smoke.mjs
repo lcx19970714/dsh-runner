@@ -12,12 +12,13 @@ function nodes(tree, predicate, result = []) {
   return result;
 }
 const css = (tree, name) => nodes(tree, n => n.props.className === name);
-async function harness({ failPanel = false, current = A, commands, runners = [], logs } = {}) {
+async function harness({ failPanel = false, current = A, commands, runners = [], logs, failOverlay = false } = {}) {
   commands ||= [{ id: 'one', title: 'One', command: 'echo one', scope: 'project', projectRoot: A, enabled: true, ports: [] },
     { id: 'two', title: 'Two', command: 'echo two', scope: 'project', projectRoot: A, enabled: true, ports: [] },
     { id: 'global', title: 'Global', command: 'echo global', scope: 'global', enabled: true, ports: [] }];
   const config = { version: 2, ui: { visible: true }, commands };
   let ui = { collapsedProjects: [A, B], collapsedGlobal: true, projectColors: {}, lastSelected: null };
+  let overlay = { enabled: false, active: false, error: '', selectedProjectPath: '' };
   const calls = [], panels = [], instances = [];
   let instance;
   const react = {
@@ -33,6 +34,16 @@ async function harness({ failPanel = false, current = A, commands, runners = [],
   const connection = { rpc: { async call(_channel, route, payload) {
     const endpoint = route.replace(/^dsh-runner\//, ''); calls.push({ endpoint, payload: clone(payload) });
     if (endpoint === 'ui/update') ui = { ...ui, ...payload };
+    if (endpoint === 'overlay/status') return { ok: true, value: clone(overlay) };
+    if (endpoint === 'overlay/set-enabled') {
+      if (failOverlay) return { ok: false, error: { code: 'overlay-failed', message: '悬浮栏未能启动' } };
+      overlay = { enabled: payload.enabled, active: payload.enabled, error: '', selectedProjectPath: payload.projectPath || overlay.selectedProjectPath };
+      return { ok: true, value: clone(overlay) };
+    }
+    if (endpoint === 'overlay/select-project') {
+      overlay = { ...overlay, selectedProjectPath: payload.projectPath };
+      return { ok: true, value: clone(overlay) };
+    }
     if (logs && endpoint.startsWith('project/log')) return { ok: true, value: await logs(endpoint, payload) };
     return { ok: true, value: endpoint === 'config/get' ? { config: clone(config) }
       : endpoint.startsWith('ui/') ? { uiState: clone(ui) }
@@ -45,10 +56,10 @@ async function harness({ failPanel = false, current = A, commands, runners = [],
     clock: { setTimeout(fn) { timers.add(fn); return fn; }, clearTimeout(fn) { timers.delete(fn); } },
     selectPanel(id) { if (failPanel) throw Error('panel unavailable'); panels.push(id); },
     report: assert.fail, contextMenus: { register: () => () => {}, notify() {} } });
-  await Promise.all([app.config.load(), app.preferences.refresh()]);
+  await Promise.all([app.config.load(), app.preferences.refresh(), app.overlay.load()]);
   calls.length = 0;
   const api = { Page: app.Page, Header: app.Header, request: app.navigation.request,
-    pending: () => app.navigation.pending, logStream: app.logs.stream, logs: app.logs, mergeLogTail };
+    pending: () => app.navigation.pending, logStream: app.logs.stream, logs: app.logs, mergeLogTail, overlay: app.overlay };
   const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
   function mount(kind) {
     const s = { kind, cursor: 0, hooks: [], effects: [], cleanup: new Map(), tree: null };
@@ -132,6 +143,22 @@ const completed = [];
   assert.equal(tail.text, '😀'.repeat(16383) + '呀');
   assert.ok(Buffer.byteLength(tail.text) <= 65536);
   completed.push('shared log stream / visibility / cursor / clear vs stale read / disposal / UTF-8 byte limit');
+}
+{
+  const h = await harness(), header = h.mount('Header'); await h.render(header);
+  let toggle = nodes(header.tree, n => n.props['data-action'] === 'desktop-overlay')[0];
+  assert.equal(toggle.props.role, 'switch'); assert.equal(toggle.props['aria-checked'], 'false');
+  toggle.props.onClick(); await h.flush(); await h.render(header);
+  toggle = nodes(header.tree, n => n.props['data-action'] === 'desktop-overlay')[0];
+  assert.equal(toggle.props['aria-checked'], 'true');
+  assert.deepEqual(h.calls.find(c => c.endpoint === 'overlay/set-enabled').payload, { enabled: true, projectPath: A });
+  toggle.props.onClick(); await h.flush(); await h.render(header);
+  assert.equal(nodes(header.tree, n => n.props['data-action'] === 'desktop-overlay')[0].props['aria-checked'], 'false');
+  h.dispose();
+  const failure = await harness({ failOverlay: true }), bad = failure.mount('Header'); await failure.render(bad);
+  nodes(bad.tree, n => n.props['data-action'] === 'desktop-overlay')[0].props.onClick(); await failure.flush(); await failure.render(bad);
+  assert.equal(css(bad.tree, 'dshRunnerDesktopError')[0].children[0], '悬浮栏未能启动');
+  failure.dispose(); completed.push('desktop overlay toggle / exact project / independent off / launch error');
 }
 {
   const h = await harness(); h.api.request({ projectPath: A, commandId: 'one' });

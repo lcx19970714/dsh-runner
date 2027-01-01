@@ -1,9 +1,14 @@
 import { containsProject } from '../../project-scope.js';
-import { 命令仍在运行 } from './commands.js';
+import { 命令仍在运行, normalizePath } from './commands.js';
 import { compositeKey, panelModel, countStatuses } from './panel-model.js';
 
 export function shortProject(path) {
   return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+}
+
+export function overlayProjectAvailable(groups, projectPath) {
+  const key = normalizePath(projectPath);
+  return Boolean(key) && groups.some(group => group.key === key);
 }
 
 function asItem({ command, runnerOnly, runner, projectPath, status, external }) {
