@@ -114,7 +114,7 @@ namespace DshRunnerOverlay
     internal sealed class OverlayWindow : Window
     {
         private const int GWL_EXSTYLE = -20, WS_EX_NOACTIVATE = 0x08000000, WS_EX_TOOLWINDOW = 0x00000080;
-        private const double SurfaceWidth = 436, TopGap = 5;
+        private const double SurfaceWidth = 436;
         private const double MotionMilliseconds = 160;
         private const uint SWP_NOSIZE = 0x0001, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010;
         private const int SM_CXDRAG = 68, SM_CYDRAG = 69;
@@ -182,7 +182,7 @@ namespace DshRunnerOverlay
             Width = SurfaceWidth;
             Rect initialArea = SystemParameters.WorkArea;
             Left = initialArea.Left + (initialArea.Width - SurfaceWidth) / 2;
-            Top = initialArea.Top + TopGap;
+            Top = initialArea.Top;
             FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
             BuildSurface();
@@ -236,7 +236,7 @@ namespace DshRunnerOverlay
         private void BuildSurface()
         {
             glass = new Border {
-                Margin = new Thickness(12), CornerRadius = new CornerRadius(24), BorderThickness = new Thickness(1),
+                Margin = new Thickness(12, 0, 12, 12), CornerRadius = new CornerRadius(24), BorderThickness = new Thickness(1),
                 Background = new LinearGradientBrush(palette.surfaceTop, palette.surfaceBottom, 90), BorderBrush = Brush(palette.border),
                 Effect = new DropShadowEffect { BlurRadius = 22, ShadowDepth = 4, Direction = 270, Opacity = palette.light ? 0.18 : 0.34, Color = Colors.Black },
                 SnapsToDevicePixels = true
@@ -735,7 +735,7 @@ namespace DshRunnerOverlay
             {
                 Rect area = SystemParameters.WorkArea;
                 Left = area.Left + (area.Width - Width) / 2;
-                Top = area.Top + TopGap;
+                Top = area.Top;
                 return;
             }
             NativeRect rect = CurrentWindowRect();
